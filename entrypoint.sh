@@ -156,9 +156,12 @@ if [ -n "${WEB_TLS_CERT:-}" ] || [ -n "${WEB_TLS_KEY:-}" ]; then
     echo "Control panel will use HTTPS."
   fi
 fi
+# --no-control-socket: gunicorn's control interface is unused here, and its
+# default socket sits in $HOME (still /root for this unprivileged user), so
+# every start logged "Control server error: [Errno 13] ... /root/.gunicorn".
 echo "Starting web control panel..."
 "${AS_APP[@]}" python3 -u -m gunicorn --chdir /app --bind "${WEB_BIND:-0.0.0.0}:8080" "${TLS_ARGS[@]}" \
-  --workers 1 --threads 4 --timeout 30 --access-logfile - \
+  --workers 1 --threads 4 --timeout 30 --access-logfile - --no-control-socket \
   web_control_panel:app &
 
 # Start the MQTT handler (-u: its stdout is a pipe; unbuffered so prints

@@ -243,10 +243,17 @@ def runtime_env(env=None, path=None):
 
 
 def fingerprint(path=None):
-    """Identity of the settings file, for change detection by the handler."""
+    """Identity of the settings file, for change detection by the handler.
+
+    The inode is part of it because save() writes a new file and renames it
+    into place, so every save changes it. Some filesystems (overlayfs,
+    network mounts) stamp timestamps with coarse granularity, where two quick
+    saves of same-length values share one (mtime, size) pair and the watcher
+    would miss the second change.
+    """
     path = path or SETTINGS_FILE
     try:
         stat = os.stat(path)
-        return (stat.st_mtime_ns, stat.st_size)
+        return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
     except OSError:
         return None

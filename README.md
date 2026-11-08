@@ -109,13 +109,13 @@ Put the settings in `.env` as above, not on the command line. Plain `docker run`
 
 Set these in `.env`. Compose passes them on. A setting that is missing or empty uses its default.
 
-Paper width, the printer device, the broker login and the MQTT topic prefix can also be changed from the web panel, without restarting. Environment variables always win: a variable set in `.env` or Compose is shown read-only in the panel. See [Settings in the panel](#settings-in-the-panel).
+Paper width, the extra feed length, the printer device, the broker login and the MQTT topic prefix can also be changed from the web panel, without restarting. Environment variables always win: a variable set in `.env` or Compose is shown read-only in the panel. See [Settings in the panel](#settings-in-the-panel).
 
 **Broker**
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MQTT_BROKER` | `your-broker-ip` | Broker address. |
+| `MQTT_BROKER` | `your-broker-ip` with Compose, `localhost` with plain `docker run` | Broker address. The Compose value is a placeholder: set it, or the container retries forever and never connects. |
 | `MQTT_PORT` | `1883` | Broker port. 8883 is usual for TLS. A bad value falls back to 1883. |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | placeholder, required | Broker login. Compose requires `MQTT_PASSWORD`; a plain `docker run` starts without a login and logs a warning. |
 | `MQTT_TLS` | off | `1` turns on TLS to the broker, using the system CA list. |
@@ -135,6 +135,7 @@ Most installs only set `MQTT_TOPIC_PREFIX`. The single-topic variables are there
 |---|---|---|
 | `PRINTER_DEVICE` | `/dev/usb/lp1` | The printer's device file. `PAPER_DEVICE` is accepted as an alias when `PRINTER_DEVICE` is not set. |
 | `PRINTER_NAME` | `ReceiptPrinter` | Name of the small monitoring queue the availability check looks at. It is not used for printing. |
+| `PRINTER_URI` | `file:<PRINTER_DEVICE>` | Device URI of that monitoring queue only. Printing writes to `PRINTER_DEVICE` directly, so leave this empty unless the queue needs a different device. |
 | `BOOT_RECEIPT` | `1` | Print a short "online" receipt after the first successful broker connect, so a boot is confirmed on paper. `0` turns the paper receipt off; the log still says the server is online. |
 | `FEED_DIST` | `0` with Compose, `2` with plain `docker run` | How many extra paper feeds after each receipt. Each is about 3 mm. |
 | `CUTTING` | `0` with Compose, `1` with plain `docker run` | `0` no cut. `1` cut after each page. `2` cut at the end of the job. |
@@ -165,7 +166,7 @@ A number that is not a whole number, or is too small, is ignored and the default
 | `WEB_BIND` | `0.0.0.0` | Address the panel listens on inside the container. Leave it alone with Docker's normal networking. |
 | `LOGIN_MAX_FAILURES` | `5` | Wrong passwords in a row before an address is locked out. `0` turns the lockout off. |
 | `LOGIN_LOCKOUT_SECONDS` | `60` | How long the lockout lasts. |
-| `TEST_PRINT_COOLDOWN` | `10` | Seconds you must wait between test prints. `0` turns it off. |
+| `TEST_PRINT_COOLDOWN` | `10` | Seconds you must wait between tests. `0` turns it off. **Send Test Print** and **Send Test Message** share this cooldown. |
 
 **Container (Compose only)**
 
@@ -359,7 +360,7 @@ Read this before you leave the panel or the broker open on your network.
 | **Broker login and print jobs** | Plain MQTT on port 1883. The password and every message can be read on the network. | Use a TLS listener: `MQTT_PORT=8883`, `MQTT_TLS=1`, and `MQTT_TLS_CA` for a private CA. The container logs a warning when it connects with no login, or without TLS to a broker that is not on this machine. |
 | **Web panel** | Plain HTTP, published on every interface. The password can be read on the network. | [Turn on HTTPS](#turn-on-https), or set `WEB_PUBLISH_BIND=127.0.0.1` and reach the panel through an SSH tunnel. A note is logged at start while the panel is plain HTTP on a non-local address. |
 | **Panel password guessing** | 5 wrong passwords from one address lock that address out for 60 seconds. | Use a long, unique `ADMIN_PASS`. Behind a reverse proxy all users share the proxy's address. |
-| **Test print** | One test print per 10 seconds. The button sends a header that other websites cannot add. | If you call `/test-print` with curl, add `-H "X-Requested-With: PrintMQTTify"`. |
+| **Test print** | One test per 10 seconds: **Send Test Print** and **Send Test Message** share the cooldown. The button sends a header that other websites cannot add. | If you call `/test-print` or `/test-message` with curl, add `-H "X-Requested-With: PrintMQTTify"`. |
 | **Flooding** | At most 16 jobs wait and 30 are accepted per minute, counted for all senders together (MQTT does not tell the container who sent a message). Each message is cut to 65,536 characters and to the lines that fit on one receipt before any drawing starts. Every drop is logged and published to `printer/last_error`. | Lower `PRINT_QUEUE_SIZE` or `MAX_JOBS_PER_MINUTE` if you want it stricter. |
 | **Container rights** | The app runs as an unprivileged user with almost all Linux capabilities dropped. | If the device file is not group-writable on the host, the app runs as root instead and logs a warning. Make the device mode `660` and group `lp` on the host to avoid that. |
 
@@ -412,6 +413,7 @@ Run `docker logs printmqttify_container`.
 | `Cannot reach MQTT broker ...; retrying in Ns` | The broker address, port or network is wrong, or the broker is down. | Check `MQTT_BROKER` and `MQTT_PORT`. |
 | `Failed to connect, return code 4` (or `5`) | The broker refused the login (4) or the account is not allowed (5). | Check `MQTT_USERNAME` and `MQTT_PASSWORD`. |
 | `No paper status from ... (printer may be unidirectional)` | The printer does not answer the paper query. | Printing is fine. The paper sensors stay empty. |
+| `lpadmin: Raw queues are deprecated and will stop working in a future version of CUPS.` | CUPS 2.4.x note about the monitoring queue the entrypoint creates at start. | Nothing. Printing never goes through CUPS; see [Why lp/the raw queue is not in the data path](./docs/hardware-notes.md). |
 | `WARNING: ... is not writable by the unprivileged 'receipt' user` | The app is running as root. | See the container rights row in [Security](#security). |
 | `WARNING: connecting to the MQTT broker without a username and password` | No broker login is set. | Set `MQTT_USERNAME` and `MQTT_PASSWORD`. |
 

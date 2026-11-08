@@ -26,10 +26,11 @@ Cannot reach the panel:
   failure is also published to `printer/last_error`.
 - Verify the printer device matches the mapped USB device: the queue device
   (`docker exec printmqttify_container lpstat -v`) should show
-  `file:/dev/usb/lpN`, and `PRINTER_DEVICE` on the container must match the
-  path given to Compose (`devices:`) — see docs/hardware-notes.md, which
-  also explains how the two USB printers can swap `/dev/usb/lp0` and
-  `/dev/usb/lp1` across reboots.
+  `device for ReceiptPrinter: /dev/usb/lpN` (`lpstat` prints the path
+  without the `file:` scheme of `PRINTER_URI`), and `PRINTER_DEVICE` on the
+  container must match the path given to Compose (`devices:`) — see
+  docs/hardware-notes.md, which also explains how the two USB printers can
+  swap `/dev/usb/lp0` and `/dev/usb/lp1` across reboots.
 - Printing writes directly to the device (CUPS is monitoring-only): jobs do
   NOT flow through `lp`. If `lpstat -W not-completed` shows stuck jobs, they
   are leftovers from an earlier stack — `cancel -a` clears them and changes

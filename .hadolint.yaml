@@ -1,6 +1,6 @@
 # hadolint config for the container image (see dockerfile).
 ignored:
-  # DL3018 (pin apk package versions): the image tracks the alpine:3.22
+  # DL3018 (pin apk package versions): the image tracks the alpine:3.24
   # branch so security updates flow in from the mirror; pinning version
   # suffixes would stop that and break the build when a build revision
   # leaves the pool.
