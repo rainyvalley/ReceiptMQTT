@@ -40,15 +40,15 @@ Writing to the kernel character device works, so the queue uses
 ## docker-compose
 
 Credentials belong in `.env` (git-ignored), not in the compose file. The service
-needs USB device access, not full privilege:
+needs the printer's character device, not raw USB access and not privilege:
 
 ```yaml
-    volumes:
-      - /dev/bus/usb:/dev/bus/usb
     devices:
       - "/dev/usb/lp1:/dev/usb/lp1"
 ```
 
+Mounting `/dev/bus/usb` would hand the container every USB device on the host
+and is not needed: the kernel's `usblp` node is what the handler writes.
 A pinned `devices:` entry like `/dev/bus/usb/001/004` is what caused a
 ten-day silent outage when the device renumbered to `001/006`.
 

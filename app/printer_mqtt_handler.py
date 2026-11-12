@@ -30,6 +30,17 @@ import escpos
 import settings_store
 
 
+def _paper_width(config):
+    """PAPER_WIDTH_MM from settings, checked: 48/58/80, else 48 with a log.
+
+    A panel value is validated by settings_store, but an environment override
+    is not. escpos.paper_width_mm() is the same guard the CLI uses, so a typo
+    in .env falls back to 48 instead of raising at import and crash-looping
+    the handler.
+    """
+    return escpos.paper_width_mm({"PAPER_WIDTH_MM": config["PAPER_WIDTH_MM"]})
+
+
 def _env_int(name, default, minimum=1):
     """Integer env var; unset, junk or below-minimum values fall back to the default."""
     raw = os.getenv(name)
@@ -75,7 +86,7 @@ failed_total_topic = _CONFIG["MQTT_FAILED_TOTAL_TOPIC"]
 paper_topic = _CONFIG["MQTT_PAPER_TOPIC"]
 paper_low_topic = _CONFIG["MQTT_PAPER_LOW_TOPIC"]
 printer_device = _CONFIG["PRINTER_DEVICE"]
-escpos.apply_paper_width(int(_CONFIG["PAPER_WIDTH_MM"]))
+escpos.apply_paper_width(_paper_width(_CONFIG))
 
 # Home Assistant MQTT discovery: every value the app publishes becomes a
 # retained config, so the device shows up with its sensors without hand-
@@ -249,7 +260,7 @@ def apply_runtime_settings(env=None, client=None):
             globals()[name] = config[key]
             changed.append(key)
 
-    paper = int(config["PAPER_WIDTH_MM"])
+    paper = _paper_width(config)
     if escpos.PAPER_WIDTH_MM != paper:
         escpos.apply_paper_width(paper)
         changed.append("PAPER_WIDTH_MM")
@@ -834,7 +845,10 @@ def on_message(client, userdata, msg):
     # silently dropped. Dropping bad bytes keeps the rest printable.
     # A retained command would reprint on every reconnect/restart; commands
     # are events, so ignore broker-replayed retained ones.
-    if getattr(msg, "retain", False) is True:
+    # paho 2.x sets a bool, paho 1.x (what the Alpine image ships) an int
+    # 0/1, so this must be a truth test: `is True` would let a retained
+    # command reprint on every reconnect/restart.
+    if getattr(msg, "retain", False):
         print(f"Ignoring retained message on topic {msg.topic}")
         return
     payload_text = msg.payload.decode(errors="ignore")

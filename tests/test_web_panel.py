@@ -341,6 +341,17 @@ class TestSettingsEndpoints:
         assert body["locked"]["MQTT_TOPIC"] is False
         assert body["file"] == str(settings_file)
 
+    def test_invalid_environment_paper_width_does_not_break_panel(
+            self, client, monkeypatch):
+        before = escpos.PAPER_WIDTH_MM
+        monkeypatch.setenv("PAPER_WIDTH_MM", "57")
+        try:
+            resp = client.get("/settings", headers=auth_pair())
+            assert resp.status_code == 200
+            assert json.loads(resp.data)["paper_width_mm"] == 48
+        finally:
+            escpos.apply_paper_width(before)
+
     def test_post_saves_paper_and_topics(self, client, settings_file):
         resp = client.post("/settings", headers=post_pair(), data={
             "PAPER_WIDTH_MM": "58",

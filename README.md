@@ -109,7 +109,7 @@ Put the settings in `.env` as above, not on the command line. Plain `docker run`
 
 Set these in `.env`. Compose passes them on. A setting that is missing or empty uses its default.
 
-Paper width, the extra feed length, the printer device, the broker login and the MQTT topic prefix can also be changed from the web panel, without restarting. Environment variables always win: a variable set in `.env` or Compose is shown read-only in the panel. See [Settings in the panel](#settings-in-the-panel).
+Paper width, the extra feed length, the printer device, the broker login and the MQTT topic prefix can also be changed from the web panel, without restarting, when they are not set in the environment. Environment variables always win: a variable set in `.env` or Compose is shown read-only in the panel. Compose fills in `PAPER_WIDTH_MM`, `PRINTER_DEVICE`, `MQTT_BROKER`, `MQTT_USERNAME` and `MQTT_PASSWORD` even when `.env` leaves them out, so under Compose those five are read-only; set them in `.env`. See [Settings in the panel](#settings-in-the-panel).
 
 **Broker**
 
@@ -210,7 +210,7 @@ The saved file contains the MQTT password and is written mode 600, readable only
 
 ### Paper width
 
-Set **`PAPER_WIDTH_MM`** in `.env` (or in `docker-compose.yml`) and restart the container, or change it in the panel and print again:
+Set **`PAPER_WIDTH_MM`** in `.env` (or in `docker-compose.yml`) and restart the container, or, when it is not set in the environment, change it in the panel and print again:
 
 ```
 PAPER_WIDTH_MM=80
@@ -357,8 +357,8 @@ Read this before you leave the panel or the broker open on your network.
 | What | Default | What to do |
 |---|---|---|
 | **Who may print** | Anyone who can publish to the command topic prints. The container does not check who sent a message. | In your broker, allow only Home Assistant to publish to `printer/commands`, and only this container to publish to the other `printer/` topics. This is set up in the broker, not here. |
-| **Broker login and print jobs** | Plain MQTT on port 1883. The password and every message can be read on the network. | Use a TLS listener: `MQTT_PORT=8883`, `MQTT_TLS=1`, and `MQTT_TLS_CA` for a private CA. The container logs a warning when it connects with no login, or without TLS to a broker that is not on this machine. |
-| **Web panel** | Plain HTTP, published on every interface. The password can be read on the network. | [Turn on HTTPS](#turn-on-https), or set `WEB_PUBLISH_BIND=127.0.0.1` and reach the panel through an SSH tunnel. A note is logged at start while the panel is plain HTTP on a non-local address. |
+| **Broker login and print jobs** | Plain MQTT on port 1883. The password and every message can be read on the network. | Use a TLS listener: `MQTT_PORT=8883`, `MQTT_TLS=1`, and `MQTT_TLS_CA` for a private CA. The container logs a warning at start when there is no login, or when TLS is off and the broker is not on this machine. |
+| **Web panel** | Plain HTTP, published on every interface. The password can be read on the network. | [Turn on HTTPS](#turn-on-https), or set `WEB_PUBLISH_BIND=127.0.0.1` and reach the panel through an SSH tunnel. A note is logged at start whenever the panel is plain HTTP and `WEB_BIND` is not loopback. The container cannot see `WEB_PUBLISH_BIND`, so the note also appears when the port is published on `127.0.0.1` only. |
 | **Panel password guessing** | 5 wrong passwords from one address lock that address out for 60 seconds. | Use a long, unique `ADMIN_PASS`. Behind a reverse proxy all users share the proxy's address. |
 | **Test print** | One test per 10 seconds: **Send Test Print** and **Send Test Message** share the cooldown. The button sends a header that other websites cannot add. | If you call `/test-print` or `/test-message` with curl, add `-H "X-Requested-With: PrintMQTTify"`. |
 | **Flooding** | At most 16 jobs wait and 30 are accepted per minute, counted for all senders together (MQTT does not tell the container who sent a message). Each message is cut to 65,536 characters and to the lines that fit on one receipt before any drawing starts. Every drop is logged and published to `printer/last_error`. | Lower `PRINT_QUEUE_SIZE` or `MAX_JOBS_PER_MINUTE` if you want it stricter. |

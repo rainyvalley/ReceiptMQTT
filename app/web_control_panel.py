@@ -219,7 +219,10 @@ def publish_test_message(config=None, payload=None, timeout=10):
 def apply_local_settings():
     """Keep this process's paper profile in step with the settings file."""
     config = settings_store.effective()
-    escpos.apply_paper_width(int(config["PAPER_WIDTH_MM"]))
+    # Validated like the handler: an invalid environment override falls back
+    # to 48 instead of raising a 500 on every panel request.
+    escpos.apply_paper_width(
+        escpos.paper_width_mm({"PAPER_WIDTH_MM": config["PAPER_WIDTH_MM"]}))
     return config
 
 

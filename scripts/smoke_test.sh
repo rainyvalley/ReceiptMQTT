@@ -4,7 +4,7 @@
 # 1. app/escpos.py selftest: header + tail structure of the ESC/POS stream.
 # 2. Raster banding structure with synthetic PBM input.
 # 3. Full pipeline (reportlab -> ghostscript pbmraw -> escpos): runs when
-#    reportlab is installed (CI installs it with apk inside alpine:3.22);
+#    reportlab is installed (CI installs it with apk inside alpine:3.24);
 #    skipped silently on hosts that cannot install it (PEP 668).
 #
 # Optional hardware-free CUPS leg: start the container with

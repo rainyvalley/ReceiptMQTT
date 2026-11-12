@@ -65,10 +65,12 @@ class TestOnMessage:
         h.flush_jobs()
         assert recorded_jobs == [("Alert", "hello")]
 
-    def test_retained_message_not_printed(self, recorded_jobs):
+    @pytest.mark.parametrize("flag", [True, 1])
+    def test_retained_message_not_printed(self, recorded_jobs, flag):
+        # paho 2.x sets a bool; paho 1.6 (the image's version) sets an int.
         raw = json.dumps({"printer_name": "P", "message": "old"}).encode()
         msg = FakeMsg(raw)
-        msg.retain = True
+        msg.retain = flag
         h.on_message(None, None, msg)
         h.flush_jobs()
         assert recorded_jobs == []
@@ -929,6 +931,20 @@ class TestSettingsReload:
             assert h.printer_device == "/dev/usb/lp9"
             assert escpos.PAPER_WIDTH_MM == 58
             assert h.discovery_node() == "kitchen_commands"
+        finally:
+            monkeypatch.undo()
+            importlib.reload(h)
+
+    def test_invalid_paper_width_env_falls_back_instead_of_crashing(
+            self, monkeypatch):
+        # README: "Any other value is ignored and 48 is used, with a line in
+        # the log." An environment override is not validated by
+        # settings_store, so the import path must guard it.
+        import importlib
+        monkeypatch.setenv("PAPER_WIDTH_MM", "57")
+        try:
+            importlib.reload(h)
+            assert escpos.PAPER_WIDTH_MM == 48
         finally:
             monkeypatch.undo()
             importlib.reload(h)

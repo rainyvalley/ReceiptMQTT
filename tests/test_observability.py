@@ -72,7 +72,7 @@ def test_failed_job_is_published_without_payload_body(fake_client):
 
 
 def test_on_message_failure_reports_title_only(fake_client, monkeypatch):
-    def bad_print(title, message, printer_name):
+    def bad_print(title, message):
         raise RuntimeError("gs failed")
     monkeypatch.setattr(h, "print_job", bad_print)
 
@@ -85,6 +85,7 @@ def test_on_message_failure_reports_title_only(fake_client, monkeypatch):
     raw = fake_client.published[0][1]
     assert "SECRET-BODY" not in raw
     assert "T" * (h.ERROR_TITLE_CAP + 1) not in raw
+    assert "gs failed" in json.loads(raw)["message"]
 
 
 def test_publish_errors_are_swallowed(monkeypatch, capsys):
