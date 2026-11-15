@@ -497,8 +497,8 @@ Discovery creates Last error, Dropped jobs and Failed jobs from these topics. La
       topic: printer/commands
       payload: >-
         {"printer_name": "ReceiptPrinter", "title": "{{
-        now().strftime('%Y-%m-%d %H:%M:%S') }}", "message": "Time for your
-        E-Shot!"}
+        now().strftime('%Y-%m-%d %H:%M:%S') }}", "message": "Example
+        text"}
 ```
 
 `title` prints bold above a divider, `message` below it, wrapped to the roll width.
