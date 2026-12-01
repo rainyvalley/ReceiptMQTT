@@ -79,11 +79,21 @@ class TestRequireAuth:
 
 
 class TestStatus:
-    def test_returns_json_with_device_probe(self, client):
+    def test_returns_json_with_device_probe(self, client, monkeypatch):
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "/dev/null open OK"))
         resp = client.get("/status", headers=auth_pair())
         assert resp.status_code == 200
         body = json.loads(resp.data)
-        assert "printers" in body and "device" in body
+        assert body == {"online": True, "device": "/dev/null open OK"}
+
+    def test_offline_probe_reports_the_reason(self, client, monkeypatch):
+        monkeypatch.setattr(
+            h, "printer_device_status",
+            lambda path=None: (False, f"{path}: No such file or directory"))
+        body = json.loads(client.get("/status", headers=auth_pair()).data)
+        assert body["online"] is False
+        assert "No such file" in body["device"]
 
 
 class TestTestPrint:
@@ -254,6 +264,9 @@ class TestLoginLockout:
             client.get("/", headers=auth_pair(password="no"),
                        environ_base={"REMOTE_ADDR": f"203.0.113.{i}"})
         assert len(w._failures) <= 5
+        # lockouts are remembered in a second table; a flood of addresses
+        # must not grow it without bound either
+        assert len(w._locked_until) <= 5
 
 
 def test_startup_note_mentions_plain_http():
@@ -264,6 +277,25 @@ def test_startup_note_mentions_plain_http():
 def test_index_sends_the_csrf_header(client):
     body = client.get("/", headers=auth_pair()).get_data(as_text=True)
     assert "X-Requested-With" in body
+
+
+class TestSecurityHeaders:
+    def test_anti_framing_and_nosniff_on_every_response(self, client):
+        resp = client.get("/", headers=auth_pair())
+        assert resp.headers["X-Frame-Options"] == "DENY"
+        assert "frame-ancestors 'none'" in resp.headers[
+            "Content-Security-Policy"]
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+    def test_headers_also_on_error_responses(self, client):
+        resp = client.get("/")
+        assert resp.status_code == 401
+        assert resp.headers["X-Frame-Options"] == "DENY"
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+    def test_settings_response_is_not_cached(self, client, settings_file):
+        resp = client.get("/settings", headers=auth_pair())
+        assert resp.headers["Cache-Control"] == "no-store"
 
 
 # ---- HTTPS (opt-in) ----
@@ -279,6 +311,30 @@ def test_startup_note_plain_http_only_when_exposed():
     assert w.startup_warnings({"WEB_TLS_CERT": "/c", "WEB_TLS_KEY": "/k"}) == []
     assert "plain HTTP" in " ".join(w.startup_warnings({}))
     assert "only one" in " ".join(w.startup_warnings({"WEB_TLS_CERT": "/c"}))
+
+
+@pytest.mark.parametrize("env", [
+    {},
+    {"WEB_TLS_CERT": "/c"},
+    {"WEB_TLS_KEY": "/k"},
+    {"WEB_TLS_CERT": "  ", "WEB_TLS_KEY": "/k"},
+    {"WEB_TLS_CERT": "/c", "WEB_TLS_KEY": "/k"},
+])
+def test_startup_warnings_agree_with_the_tls_gate(env):
+    """One rule everywhere: HTTPS exactly when both variables are non-empty.
+
+    entrypoint.sh's shell test is what starts gunicorn with --certfile, so
+    tls_paths() (used for the dev server and for "is TLS on") and
+    startup_warnings() (what the log claims) must never disagree with it.
+    """
+    tls_on = w.tls_paths(env) is not None
+    warnings = w.startup_warnings(env)
+    assert tls_on == bool(env.get("WEB_TLS_CERT", "").strip()
+                          and env.get("WEB_TLS_KEY", "").strip())
+    if tls_on:
+        assert warnings == []
+    else:
+        assert warnings, env
 
 
 def test_gunicorn_serves_https_with_generated_cert(tmp_path):
@@ -318,17 +374,6 @@ def test_gunicorn_serves_https_with_generated_cert(tmp_path):
 
 
 class TestSettingsEndpoints:
-    @pytest.fixture
-    def settings_file(self, tmp_path, monkeypatch):
-        path = tmp_path / "settings.json"
-        monkeypatch.setattr(w.settings_store, "SETTINGS_FILE", str(path))
-        for key in w.settings_store.KEYS:
-            monkeypatch.delenv(key, raising=False)
-        monkeypatch.delenv("PAPER_DEVICE", raising=False)
-        before = escpos.PAPER_WIDTH_MM
-        yield path
-        escpos.apply_paper_width(before)
-
     def test_requires_auth(self, client):
         assert client.get("/settings").status_code == 401
         assert client.post("/settings", data={"PAPER_WIDTH_MM": "48"}
@@ -357,14 +402,14 @@ class TestSettingsEndpoints:
             "PAPER_WIDTH_MM": "58",
             "MQTT_TOPIC": "kitchen/commands",
             "MQTT_AVAILABILITY_TOPIC": "kitchen/availability",
-            "PRINTER_DEVICE": "/dev/usb/lp0",
+            "PRINTER_DEVICE": "/dev/null",
         })
         body = json.loads(resp.data)
         assert resp.status_code == 200 and body["saved"] is True
         saved = json.loads(settings_file.read_text())
         assert saved["MQTT_TOPIC"] == "kitchen/commands"
         assert saved["MQTT_AVAILABILITY_TOPIC"] == "kitchen/availability"
-        assert saved["PRINTER_DEVICE"] == "/dev/usb/lp0"
+        assert saved["PRINTER_DEVICE"] == "/dev/null"
         # the panel applies paper width to its own test-print raster
         assert escpos.PAPER_WIDTH_MM == 58
 
@@ -454,10 +499,16 @@ class TestTestMessage:
 
 
 class TestPublishTestMessage:
-    def _fake_client(self, events):
+    def _fake_client(self, events, rc=0, acknowledged=True):
         class Info:
+            def __init__(self):
+                self.rc = rc
+
             def wait_for_publish(self, timeout):
                 events["waited"] = timeout
+
+            def is_published(self):
+                return acknowledged
 
         class Fake:
             def username_pw_set(self, user, password):
@@ -507,18 +558,36 @@ class TestPublishTestMessage:
             payload="job")
         assert "auth" not in events
 
+    def test_refused_publish_is_an_error(self, monkeypatch):
+        events = {}
+        monkeypatch.setattr(w, "new_mqtt_client",
+                            lambda: self._fake_client(events, rc=4))
+        monkeypatch.setattr(w.handler, "configure_tls", lambda client: None)
+        with pytest.raises(RuntimeError, match="refused"):
+            w.publish_test_message(
+                config={"MQTT_BROKER": "localhost",
+                        "MQTT_TOPIC": "printer/commands",
+                        "MQTT_USERNAME": "", "MQTT_PASSWORD": ""},
+                payload="job", timeout=1)
+        # the connection is still torn down on the error path
+        assert events["stopped"] is True and events["disconnected"] is True
+
+    def test_unacknowledged_publish_is_an_error(self, monkeypatch):
+        events = {}
+        monkeypatch.setattr(w, "new_mqtt_client",
+                            lambda: self._fake_client(events,
+                                                      acknowledged=False))
+        monkeypatch.setattr(w.handler, "configure_tls", lambda client: None)
+        with pytest.raises(RuntimeError, match="acknowledge"):
+            w.publish_test_message(
+                config={"MQTT_BROKER": "localhost",
+                        "MQTT_TOPIC": "printer/commands",
+                        "MQTT_USERNAME": "", "MQTT_PASSWORD": ""},
+                payload="job", timeout=1)
+        assert events["waited"] == 1
+
 
 class TestDiscoveryInfo:
-    @pytest.fixture
-    def settings_file(self, tmp_path, monkeypatch):
-        path = tmp_path / "settings.json"
-        monkeypatch.setattr(w.settings_store, "SETTINGS_FILE", str(path))
-        for key in w.settings_store.KEYS:
-            monkeypatch.delenv(key, raising=False)
-        before = escpos.PAPER_WIDTH_MM
-        yield path
-        escpos.apply_paper_width(before)
-
     def test_reports_node_and_acl(self, client, settings_file):
         body = json.loads(client.get("/settings", headers=auth_pair()).data)
         assert body["discovery"]["enabled"] is True
@@ -535,16 +604,6 @@ class TestDiscoveryInfo:
 
 
 class TestTopicPrefixField:
-    @pytest.fixture
-    def settings_file(self, tmp_path, monkeypatch):
-        path = tmp_path / "settings.json"
-        monkeypatch.setattr(w.settings_store, "SETTINGS_FILE", str(path))
-        for key in w.settings_store.KEYS:
-            monkeypatch.delenv(key, raising=False)
-        before = escpos.PAPER_WIDTH_MM
-        yield path
-        escpos.apply_paper_width(before)
-
     def test_post_prefix_sets_every_topic(self, client, settings_file):
         resp = client.post("/settings", headers=post_pair(),
                            data={"MQTT_TOPIC_PREFIX": "receiptprinter2"})

@@ -28,9 +28,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-lint.txt
+
       - name: Install lint tools
         run: |
-          pip install ruff yamllint shellcheck-py
+          # Versions and artifact hashes are pinned, so the lint job runs
+          # exactly the tools reviewed here.
+          pip install --require-hashes -r requirements-lint.txt
           # Release binaries are pinned by version AND sha256 (from each
           # release's published checksums) so a swapped asset fails the job.
           curl -sfL \
@@ -108,7 +117,7 @@ jobs:
 
       - name: Run pipeline smoke test
         run: |
-          # The container runs as root and CUPS is not started here, so only
+          # The container runs as root here and no printer node exists, so only
           # the in-process pipeline (reportlab -> gs -> escpos) is exercised.
           docker run --rm -v "$PWD:/src" -w /src alpine:3.24 sh -c '
             apk add --no-cache bash python3 py3-reportlab ghostscript xxd \
@@ -143,7 +152,14 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
       - name: Build amd64 image
-        run: docker build -f dockerfile -t receiptmqtt:ci .
+        # buildx + the same gha cache the push job uses: the four
+        # dependency install layers (pip pins, apk packages) are rebuilt
+        # here from cache, so this gate does not double the CI wall time.
+        run: |
+          docker buildx build --platform linux/amd64 -f dockerfile \
+            -t receiptmqtt:ci --load \
+            --cache-from type=gha,scope=receiptmqtt \
+            --cache-to type=gha,mode=max,scope=receiptmqtt .
 
       - name: Build arm images
         run: |
@@ -151,7 +167,9 @@ jobs:
           # the v7 tag exists so an ARMv7 host selects it directly.
           for v in v6 v7; do
             docker buildx build --platform "linux/arm/$v" -f dockerfile \
-              -t "receiptmqtt:ci-arm$v" --load .
+              -t "receiptmqtt:ci-arm$v" --load \
+              --cache-from type=gha,scope=receiptmqtt \
+              --cache-to type=gha,mode=max,scope=receiptmqtt .
           done
 
       - name: Unit tests on the image's Python stack (arm/v6)
@@ -238,5 +256,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Explicit scope shared with the container-check job above, so
+          # its per-platform builds warm this multi-platform build.
+          cache-from: type=gha,scope=receiptmqtt
+          cache-to: type=gha,mode=max,scope=receiptmqtt

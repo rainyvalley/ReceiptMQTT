@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Hardware-free end-to-end smoke test for the raw-queue print pipeline.
+# Hardware-free end-to-end smoke test for the direct-to-device print pipeline.
 #
 # 1. app/escpos.py selftest: header + tail structure of the ESC/POS stream.
 # 2. Raster banding structure with synthetic PBM input.
-# 3. Full pipeline (reportlab -> ghostscript pbmraw -> escpos): runs when
-#    reportlab is installed (CI installs it with apk inside alpine:3.24);
+# 3. Full pipeline (reportlab -> ghostscript pbmraw -> escpos -> device): runs
+#    when reportlab is installed (CI installs it with apk inside alpine:3.24);
 #    skipped silently on hosts that cannot install it (PEP 668).
 #
-# Optional hardware-free CUPS leg: start the container with
-# PRINTER_DEVICE=/tmp/out.bin, publish an MQTT test message, and check
-# /tmp/out.bin for the expected bytes below.
+# Optional hardware-free container leg: start the container with
+# PRINTER_DEVICE=/tmp/out.bin (allowed by the panel's device validation),
+# publish an MQTT test message, and check /tmp/out.bin for the expected bytes
+# below.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -60,7 +61,7 @@ h = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h)
 import escpos
 
-# reportlab -> gs -> escpos, without the CUPS queue leg (no cupsd here)
+# reportlab -> gs -> escpos, the same chain print_job() runs (no device here)
 import tempfile, os
 settings = escpos.EscposSettings.from_env()
 fd, pdf_path = tempfile.mkstemp(prefix="smoke_", suffix=".pdf")

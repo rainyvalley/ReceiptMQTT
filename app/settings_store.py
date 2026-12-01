@@ -12,6 +12,8 @@ holds the MQTT password, so it is written 0600 inside a 0700 directory.
 
 import json
 import os
+import stat
+import sys
 import tempfile
 
 SETTINGS_FILE = os.getenv("SETTINGS_FILE") or "/app/data/settings.json"
@@ -85,6 +87,31 @@ def env_value(key, env=None):
     return None
 
 
+def env_int(name, default, minimum=None, env=None, stream=None):
+    """Integer environment variable; unset, junk or too-small values use default.
+
+    `minimum` is optional because callers differ: queue sizes must be at
+    least one, while the printer's numeric option indexes may legitimately be
+    zero. Warnings go to `stream` (stdout by default) so callers that have
+    always logged to stderr can keep doing so.
+    """
+    env = os.environ if env is None else env
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    stream = sys.stdout if stream is None else stream
+    try:
+        value = int(raw)
+    except ValueError:
+        print(f"Ignoring invalid {name}={raw!r}; using {default}", file=stream)
+        return default
+    if minimum is not None and value < minimum:
+        print(f"Ignoring {name}={value} (minimum {minimum}); using {default}",
+              file=stream)
+        return default
+    return value
+
+
 def locked(env=None):
     """Which keys the environment controls and the panel must not change."""
     return {key: env_value(key, env) is not None for key in KEYS}
@@ -139,8 +166,37 @@ def effective(env=None, path=None):
     return values
 
 
+def _is_allowed_device(path):
+    """True for a printer character device, or a regular file under /tmp.
+
+    The panel only accepts a device that exists and is a character device:
+    a typo or an unplugged printer would otherwise be saved happily and
+    every later job would fail on the worker. The one regular-file exception
+    is a path under /tmp, which is how scripts/smoke_test.sh (and hardware-
+    free tests) feed the pipeline without a printer. The path is resolved
+    first, so a symlink cannot smuggle in another file.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if stat.S_ISCHR(st.st_mode):
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    real = os.path.realpath(path)
+    tmp = os.path.realpath(tempfile.gettempdir())
+    return real == tmp or real.startswith(tmp + os.sep)
+
+
 def validate(values):
-    """(clean values, errors) for the keys that were submitted."""
+    """(clean values, errors) for the keys that were submitted.
+
+    Only panel-originated values reach this: settings_store.update() skips
+    environment-locked keys, so PRINTER_DEVICE from Compose/.env (or a plain
+    `docker run -e`) is never checked against the hardware the panel process
+    can see. That override stays unrestricted, as before.
+    """
     clean, errors = {}, []
     for key, raw in values.items():
         if key not in KEYS:
@@ -168,6 +224,11 @@ def validate(values):
         elif key == "PRINTER_DEVICE":
             if not value.startswith("/") or value == "/":
                 errors.append("PRINTER_DEVICE must be an absolute path")
+                continue
+            if not _is_allowed_device(value):
+                errors.append("PRINTER_DEVICE must be an existing character "
+                              "device (a regular file under /tmp is allowed "
+                              "for smoke tests)")
                 continue
         elif key == "MQTT_BROKER":
             if not value or any(ch.isspace() for ch in value):

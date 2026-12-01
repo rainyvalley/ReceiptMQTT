@@ -1,1 +1,15 @@
 **/__pycache__/
+
+# Never ship credentials, history, local certs or dev-only files.
+.env
+.env.*
+.git/
+certs/
+*.bak
+*.bak2
+*.backup
+tests/
+docs/
+.github/
+*.md
+docker-compose*.yml

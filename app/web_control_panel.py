@@ -2,19 +2,24 @@
 
 Endpoints:
   /            status, test print and the settings form
-  /status      lpstat -p output plus a device-open probe, as JSON
+  /status      the device-open probe (online/offline and why), as JSON
   /settings    GET current values, POST changes (paper, broker, login, topics,
                device)
   /test-print  write the escpos selftest raster straight to PRINTER_DEVICE
   /test-message  publish a print job through the broker (end-to-end check)
 
-CUPS itself is loopback-only now that printing is a raw queue, so this panel
-is the only network-facing surface besides MQTT. It is protected with HTTP
-Basic auth using ADMIN_USER / ADMIN_PASS and speaks plain HTTP unless WEB_TLS_CERT and
-WEB_TLS_KEY are set (then the entrypoint serves HTTPS); otherwise put a reverse
-proxy with TLS in front of it, or keep it on localhost. Repeated wrong
-passwords from one address are locked out for a while, and /test-print has a
-cooldown.
+The panel is the only network-facing surface besides MQTT: the image runs no
+print server. It is protected with HTTP Basic auth using ADMIN_USER /
+ADMIN_PASS and speaks plain HTTP unless WEB_TLS_CERT and WEB_TLS_KEY are set
+(then the entrypoint serves HTTPS); otherwise put a reverse proxy with TLS in
+front of it, or keep it on localhost. Repeated wrong passwords from one
+address are locked out for a while, and /test-print has a cooldown.
+
+TLS is switched on by entrypoint.sh, and its shell test is authoritative:
+HTTPS is used exactly when both WEB_TLS_CERT and WEB_TLS_KEY are non-empty.
+tls_paths() and startup_warnings() below must agree with that test (and are
+tested against it), because a mismatch would either advertise plain HTTP while
+gunicorn serves HTTPS or the reverse.
 
 The settings form stores paper width, printer device, broker login and the
 MQTT topic prefix in one JSON file. Environment variables set in Compose/.env still
@@ -30,7 +35,6 @@ import functools
 import hmac
 import json
 import os
-import subprocess
 import threading
 import time
 from datetime import datetime
@@ -39,32 +43,35 @@ import escpos
 import printer_mqtt_handler as handler
 import settings_store
 
-try:
-    import paho.mqtt.client as mqtt
-except ImportError:  # tests and pipeline-only installs without paho
-    mqtt = None
 from flask import Flask, render_template, request, jsonify, Response
 
 app = Flask(__name__)
 
-cups_admin_user = os.getenv("ADMIN_USER", "admin")
-cups_admin_pass = os.environ.get("ADMIN_PASS", "")
-if not cups_admin_pass:
+
+@app.after_request
+def security_headers(response):
+    """Anti-framing/nosniff headers on every panel response.
+
+    Without frame-ancestors a hostile page could overlay the panel and click
+    its buttons for a logged-in admin. /settings carries the MQTT password,
+    so it must not be cached by a shared proxy or the browser.
+    """
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Content-Security-Policy",
+                                 "frame-ancestors 'none'")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.path.startswith("/settings"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+panel_admin_user = os.getenv("ADMIN_USER", "admin")
+panel_admin_pass = os.environ.get("ADMIN_PASS", "")
+if not panel_admin_pass:
     raise SystemExit("ADMIN_PASS is not set; control panel cannot start safely.")
 
 def _env_number(name, default, minimum=0):
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        print(f"Ignoring invalid {name}={raw!r}; using {default}")
-        return default
-    if value < minimum:
-        print(f"Ignoring {name}={value} (minimum {minimum}); using {default}")
-        return default
-    return value
+    """Integer env var; unset, junk or too-small values use the default."""
+    return settings_store.env_int(name, default, minimum)
 
 
 # Login lockout: this many wrong passwords from one address within the window
@@ -120,6 +127,14 @@ def _record_failure(addr):
         recent.append(now)
         _failures[addr] = recent
         if len(recent) >= LOGIN_MAX_FAILURES:
+            if addr not in _locked_until:
+                # A fresh lock: keep the map bounded too, dropping expired
+                # entries first so a live lock is not evicted needlessly.
+                for stale in [a for a, end in _locked_until.items()
+                              if end <= now]:
+                    del _locked_until[stale]
+                if len(_locked_until) >= MAX_TRACKED_ADDRESSES:
+                    _locked_until.pop(next(iter(_locked_until)))
             _locked_until[addr] = now + LOCKOUT_SECONDS
             print(f"Control panel: {len(recent)} wrong passwords from {addr}; "
                   f"locked out for {LOCKOUT_SECONDS}s")
@@ -128,10 +143,16 @@ def _record_failure(addr):
 def _record_success(addr):
     with _THROTTLE_LOCK:
         _failures.pop(addr, None)
+        _locked_until.pop(addr, None)
 
 
 def tls_paths(env=None):
-    """(cert, key) from WEB_TLS_CERT / WEB_TLS_KEY, or None for plain HTTP."""
+    """(cert, key) from WEB_TLS_CERT / WEB_TLS_KEY, or None for plain HTTP.
+
+    This mirrors entrypoint.sh's shell test exactly - both variables must be
+    non-empty - because that test is what decides whether gunicorn is started
+    with --certfile/--keyfile.
+    """
     env = os.environ if env is None else env
     cert = (env.get("WEB_TLS_CERT") or "").strip()
     key = (env.get("WEB_TLS_KEY") or "").strip()
@@ -139,15 +160,20 @@ def tls_paths(env=None):
 
 
 def startup_warnings(env=None):
-    """Plain-language notes about the panel's exposure (printed at start)."""
+    """Plain-language notes about the panel's exposure (printed at start).
+
+    Shares tls_paths() with the server setup, so "HTTPS is on" here and in
+    entrypoint.sh cannot drift apart.
+    """
     env = os.environ if env is None else env
+    paths = tls_paths(env)
+    if paths:
+        return []
     cert = (env.get("WEB_TLS_CERT") or "").strip()
     key = (env.get("WEB_TLS_KEY") or "").strip()
     if bool(cert) != bool(key):
         return ["WARNING: set both WEB_TLS_CERT and WEB_TLS_KEY to turn on "
                 "HTTPS; only one is set."]
-    if cert:
-        return []
     bind = web_bind(env)
     if bind in ("127.0.0.1", "::1", "localhost"):
         return []
@@ -165,8 +191,8 @@ def check_auth(username, password):
     # constant-time compares on bytes: compare_digest raises TypeError on a
     # str with non-ASCII characters (Basic auth is latin-1-decoded), so
     # encode first. '&' (not `and`) so both fields are always compared.
-    return hmac.compare_digest(username.encode(), cups_admin_user.encode()) & \
-        hmac.compare_digest(password.encode(), cups_admin_pass.encode())
+    return hmac.compare_digest(username.encode(), panel_admin_user.encode()) & \
+        hmac.compare_digest(password.encode(), panel_admin_pass.encode())
 
 
 def current_device():
@@ -175,14 +201,8 @@ def current_device():
 
 
 def new_mqtt_client():
-    """paho client for both 1.x and 2.x, matching the handler's choice."""
-    if mqtt is None:
-        raise RuntimeError("paho-mqtt is not installed")
-    try:
-        return mqtt.Client(mqtt.CallbackAPIVersion.VERSION1,
-                           protocol=mqtt.MQTTv311)
-    except AttributeError:
-        return mqtt.Client(protocol=mqtt.MQTTv311)
+    """paho client for both 1.x and 2.x; the handler owns the client setup."""
+    return handler.new_mqtt_client()
 
 
 def publish_test_message(config=None, payload=None, timeout=10):
@@ -208,8 +228,17 @@ def publish_test_message(config=None, payload=None, timeout=10):
     client.connect(config["MQTT_BROKER"], handler.broker_port, timeout)
     client.loop_start()
     try:
-        client.publish(config["MQTT_TOPIC"], payload, qos=1).wait_for_publish(
-            timeout)
+        info = client.publish(config["MQTT_TOPIC"], payload, qos=1)
+        rc = getattr(info, "rc", 0)
+        if rc not in (0, None):
+            raise RuntimeError(f"broker refused the publish (rc={rc})")
+        info.wait_for_publish(timeout)
+        # wait_for_publish() only waits; it does not tell the caller that the
+        # broker acknowledged. Without this check a timed-out test would be
+        # reported as sent when nothing reached the broker.
+        if not info.is_published():
+            raise RuntimeError("broker did not acknowledge the test message "
+                               f"within {timeout}s")
     finally:
         client.loop_stop()
         client.disconnect()
@@ -227,17 +256,13 @@ def apply_local_settings():
 
 
 def device_probe():
-    """Can we open the printer device right now? lpstat says nothing about
-    the USB device; this is what /status should really show."""
-    device = current_device()
-    if not device:
-        return "no PRINTER_DEVICE configured"
-    try:
-        fd = os.open(device, os.O_WRONLY)
-        os.close(fd)
-        return f"{device} open OK"
-    except OSError as e:
-        return f"{device}: {e.strerror or e}"
+    """(online, detail) for the printer device right now.
+
+    There is no queue to ask: ESC/POS bytes go straight to PRINTER_DEVICE, so
+    opening the device is the only status that reflects reality. EBUSY counts
+    as online (a job is using it); see handler.printer_device_status().
+    """
+    return handler.printer_device_status(current_device())
 
 
 def require_auth(f):
@@ -277,14 +302,9 @@ def index():
 @app.route('/status')
 @require_auth
 def status():
-    """Queue state AND the live device-probe result."""
-    try:
-        printers = subprocess.check_output(["lpstat", "-p"], text=True,
-                                           timeout=10)
-        printers = printers.strip().split("\n")
-    except Exception:
-        printers = ["lpstat failed: see container logs"]
-    return jsonify({"printers": printers, "device": device_probe()})
+    """Live printer device probe (the only status there is, post-CUPS)."""
+    online, detail = device_probe()
+    return jsonify({"online": online, "device": detail})
 
 
 @app.route('/test-print', methods=['POST'])
@@ -293,7 +313,8 @@ def test_print():
     """Print the internal test pattern directly to the printer device.
 
     Runs the same selftest raster the app prints, byte-for-byte, straight to
-    the device; the CUPS raw+file: queue discards such jobs.
+    the device: there is no print queue in the image, and the bytes the
+    printer needs are ESC/POS the app builds itself.
     """
     # Browsers replay cached Basic credentials on cross-site form POSTs, so
     # any page the admin visits could fire prints (CSRF). Two checks: fetch
@@ -344,7 +365,8 @@ def _settings_guard():
 def get_settings():
     """Current values, environment locks, and the discovery ACL hint."""
     config = apply_local_settings()
-    node = f"receiptmqtt_{handler.discovery_node(config['MQTT_TOPIC'])}"
+    node = handler.discovery_object_id(
+        handler.discovery_node(config['MQTT_TOPIC']))
     locked = settings_store.locked()
     return jsonify({"settings": config,
                     "locked": locked,
@@ -359,8 +381,8 @@ def get_settings():
                         "enabled": handler.HA_DISCOVERY,
                         "prefix": handler.HA_DISCOVERY_PREFIX,
                         "node": node,
-                        "acl": (f"topic write {handler.HA_DISCOVERY_PREFIX}/+/"
-                                f"{node}/+/config"),
+                        "acl": handler.discovery_acl(
+                            handler.discovery_node(config['MQTT_TOPIC'])),
                     }})
 
 

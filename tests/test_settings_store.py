@@ -1,6 +1,7 @@
 """Tests for settings_store: precedence, validation, atomic saves."""
 
 import json
+import os
 
 import pytest
 
@@ -115,6 +116,81 @@ class TestUpdate:
         assert result["saved"] is False
         assert any(message in error for error in result["errors"])
         assert not path.exists()
+
+
+class TestPrinterDevice:
+    """Panel-saved devices must be real character devices, or a /tmp file."""
+
+    def test_character_device_is_accepted(self, tmp_path):
+        if not os.path.exists("/dev/null"):
+            pytest.skip("/dev/null not available")
+        result = settings_store.update(
+            {"PRINTER_DEVICE": "/dev/null"}, env={}, path=tmp_path / "s.json")
+        assert result["saved"] is True and result["errors"] == []
+
+    def test_regular_file_under_temp_dir_is_accepted_for_smoke_tests(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings_store.tempfile, "gettempdir",
+                            lambda: str(tmp_path))
+        fake = tmp_path / "out.bin"
+        fake.write_bytes(b"")
+        result = settings_store.update(
+            {"PRINTER_DEVICE": str(fake)}, env={}, path=tmp_path / "s.json")
+        assert result["saved"] is True, result["errors"]
+
+    def test_regular_file_elsewhere_is_refused(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings_store.tempfile, "gettempdir",
+                            lambda: str(tmp_path / "only-here"))
+        other = tmp_path / "elsewhere.bin"
+        other.write_bytes(b"")
+        result = settings_store.update(
+            {"PRINTER_DEVICE": str(other)}, env={}, path=tmp_path / "s.json")
+        assert result["saved"] is False
+        assert any("character device" in e for e in result["errors"])
+        assert not (tmp_path / "s.json").exists()
+
+    def test_symlink_out_of_temp_dir_is_refused(self, tmp_path, monkeypatch):
+        allowed = tmp_path / "allowed"
+        allowed.mkdir()
+        monkeypatch.setattr(settings_store.tempfile, "gettempdir",
+                            lambda: str(allowed))
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"")
+        (allowed / "link").symlink_to(outside)
+        result = settings_store.update(
+            {"PRINTER_DEVICE": str(allowed / "link")}, env={},
+            path=tmp_path / "s.json")
+        assert result["saved"] is False
+        assert any("character device" in e for e in result["errors"])
+
+    def test_missing_path_is_refused(self, tmp_path):
+        result = settings_store.update(
+            {"PRINTER_DEVICE": "/dev/definitely-not-here"},
+            env={}, path=tmp_path / "s.json")
+        assert result["saved"] is False
+        assert any("character device" in e for e in result["errors"])
+
+    def test_fifo_and_directory_are_refused(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings_store.tempfile, "gettempdir",
+                            lambda: str(tmp_path))
+        fifo = tmp_path / "fifo"
+        os.mkfifo(fifo)
+        for value in (str(fifo), str(tmp_path)):
+            result = settings_store.update(
+                {"PRINTER_DEVICE": value}, env={}, path=tmp_path / "s.json")
+            assert result["saved"] is False, value
+            assert any("character device" in e for e in result["errors"])
+
+    def test_environment_override_is_not_checked(self, tmp_path):
+        # Compose/.env values stay unrestricted: update() skips locked keys,
+        # so an unplugged printer configured there does not block the panel.
+        result = settings_store.update(
+            {"PAPER_WIDTH_MM": "58"}, env={"PRINTER_DEVICE": "/dev/absent"},
+            path=tmp_path / "s.json")
+        assert result["saved"] is True
+        values = settings_store.effective(
+            env={"PRINTER_DEVICE": "/dev/absent"}, path=tmp_path / "s.json")
+        assert values["PRINTER_DEVICE"] == "/dev/absent"
 
 
 class TestTopicPrefix:

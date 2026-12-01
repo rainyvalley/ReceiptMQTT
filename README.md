@@ -133,9 +133,8 @@ Most installs only set `MQTT_TOPIC_PREFIX`. The single-topic variables are there
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PRINTER_DEVICE` | `/dev/usb/lp1` | The printer's device file. `PAPER_DEVICE` is accepted as an alias when `PRINTER_DEVICE` is not set. |
-| `PRINTER_NAME` | `ReceiptPrinter` | Name of the small monitoring queue the availability check looks at. It is not used for printing. |
-| `PRINTER_URI` | `file:<PRINTER_DEVICE>` | Device URI of that monitoring queue only. Printing writes to `PRINTER_DEVICE` directly, so leave this empty unless the queue needs a different device. |
+| `PRINTER_DEVICE` | `/dev/usb/lp1` | The printer's device file. `PAPER_DEVICE` is accepted as an alias when `PRINTER_DEVICE` is not set. A value saved from the panel must be an existing character device; a regular file is accepted only under `/tmp`, which is how the smoke test runs without hardware. A value set here or in `.env` is used as given. |
+| `PRINTER_NAME` | `ReceiptPrinter` | Name the panel puts in its test message. It is also the default Home Assistant device name (`HA_DEVICE_NAME` overrides that). It does not name a queue: the image has no print server. |
 | `BOOT_RECEIPT` | `1` | Print a short "online" receipt after the first successful broker connect, so a boot is confirmed on paper. `0` turns the paper receipt off; the log still says the server is online. |
 | `FEED_DIST` | `0` with Compose, `2` with plain `docker run` | How many extra paper feeds after each receipt. Each is about 3 mm. |
 | `CUTTING` | `0` with Compose, `1` with plain `docker run` | `0` no cut. `1` cut after each page. `2` cut at the end of the job. |
@@ -193,7 +192,7 @@ The panel can change these values, so a plain `docker run` install can set them 
 
 Paper width and the device take effect on the next print. A broker, login or topic change reconnects within a couple of seconds; the log says `Settings changed: ...`. Home Assistant discovery is republished on that reconnect. If your broker ACL names the discovery prefix, remember that changing the topic prefix changes it too, unless `HA_NODE_ID` is set.
 
-Values are stored in `/app/data/settings.json` inside the container. `docker-compose.yml` mounts a named volume there, so they survive `docker compose up -d` and `docker compose down`; `docker compose down -v` removes them. Without Compose, mount a directory at `/app/data` yourself.
+Values are stored in `/app/data/settings.json` inside the container (`SETTINGS_FILE` overrides that path, which is mainly useful for tests). `docker-compose.yml` mounts a named volume there, so they survive `docker compose up -d` and `docker compose down`; `docker compose down -v` removes them. Without Compose, mount a directory at `/app/data` yourself.
 
 **The environment always wins.** If a variable is set and not empty in Compose or `.env`, the panel shows that field as "set in the environment" and cannot change it. The panel fills in the rest.
 
@@ -226,6 +225,8 @@ The setting also picks the print area. A "58 mm" roll prints a 48 mm area, using
 
 Any other value is ignored and 48 is used, with a line in the log.
 
+A change saved while a receipt is printing applies to the next receipt. The job in flight keeps the paper width it started with, so its PDF, raster width and band size stay consistent.
+
 **48 mm and 58 mm have been tested on real printers. 80 mm has not.** It is covered by unit tests only. If a receipt comes out cut off or too narrow, set `PAPER_WIDTH_MM` back to `48` and open an issue.
 
 ### Long receipts
@@ -241,9 +242,9 @@ To print longer receipts, raise `RASTER_HEIGHT_PX` in `.env` (for example `1600`
 ## Two printers on two systems
 
 Run one container per printer. The printers can be on two machines or on one;
-either way each container has its own CUPS, web panel and memory limit. They
-share a broker, so every topic must be different, or the printers read each
-other's jobs and overwrite each other's retained state.
+either way each container has its own web panel, settings volume and memory
+limit. They share a broker, so every topic must be different, or the printers
+read each other's jobs and overwrite each other's retained state.
 
 **One host per printer.** Clone this repo on each machine and use the same
 `docker-compose.yml`. Only `.env` and the device mapping differ.
@@ -364,7 +365,10 @@ Read this before you leave the panel or the broker open on your network.
 | **Flooding** | At most 16 jobs wait and 30 are accepted per minute, counted for all senders together (MQTT does not tell the container who sent a message). Each message is cut to 65,536 characters and to the lines that fit on one receipt before any drawing starts. Every drop is logged and published to `printer/last_error`. | Lower `PRINT_QUEUE_SIZE` or `MAX_JOBS_PER_MINUTE` if you want it stricter. |
 | **Container rights** | The app runs as an unprivileged user with almost all Linux capabilities dropped. | If the device file is not group-writable on the host, the app runs as root instead and logs a warning. Make the device mode `660` and group `lp` on the host to avoid that. |
 
-CUPS runs inside the container only for the availability check. It listens on the container's loopback and publishes no port.
+No print server runs in the container. Receipts are rendered to ESC/POS by
+the app and written to `PRINTER_DEVICE` directly, and the availability check
+opens that device itself, so there is no queue, no port 631 and no CUPS
+process to secure.
 
 ---
 
@@ -378,7 +382,7 @@ The panel serves HTTPS when you give it a certificate and key. Without them it s
 scripts/make-cert.sh certs printer.local
 ```
 
-It writes `certs/panel.crt` and `certs/panel.key`. To use your own certificate instead, skip this step.
+It writes `certs/panel.crt` and `certs/panel.key`. The certificate is left readable by everyone (mode 644); the key is mode 600 and owned by uid/gid 10001, the container's unprivileged app user, so only the panel can read it. If you run the script as a normal user and it cannot change ownership, it prints the `sudo chown 10001:10001 certs/panel.key` command to run. To use your own certificate instead, skip this step.
 
 **2. Mount the folder and set two lines in `.env`.** In `docker-compose.override.yml` add `volumes: ["./certs:/certs:ro"]` under the service. In `.env`:
 
@@ -392,8 +396,8 @@ WEB_TLS_KEY=/certs/panel.key
 | You see | It means | Do this |
 |---|---|---|
 | Browser warns about the certificate | It is self-signed. | Accept it once, or import `panel.crt` into your browser. |
-| Log says "not readable by the app user" | The files are missing or private to root. | Check the mount path and that the files are readable (mode 644); the panel falls back to plain HTTP. |
-| Log says "Using plain HTTP" | Only one of the two settings is set, or the cert or key file cannot be read. | Set both, and make the files readable by the app user. |
+| Log says "not readable by the app user" | The files are missing or the key is private to another user. | Check the mount path. The certificate must be readable (mode 644); the key must be mode 600 and owned by uid 10001 (run `sudo chown 10001:10001 certs/panel.key`). Until then the panel stays on plain HTTP. |
+| Log says "Using plain HTTP" | Only one of the two settings is set, or the cert or key file cannot be read. | Set both, and make the cert readable by the app user and the key owned by uid 10001. |
 
 With curl, add `--cacert certs/panel.crt`. The MQTT connection has its own TLS settings; see `MQTT_TLS` above.
 
@@ -413,7 +417,7 @@ Run `docker logs printmqttify_container`.
 | `Cannot reach MQTT broker ...; retrying in Ns` | The broker address, port or network is wrong, or the broker is down. | Check `MQTT_BROKER` and `MQTT_PORT`. |
 | `Failed to connect, return code 4` (or `5`) | The broker refused the login (4) or the account is not allowed (5). | Check `MQTT_USERNAME` and `MQTT_PASSWORD`. |
 | `No paper status from ... (printer may be unidirectional)` | The printer does not answer the paper query. | Printing is fine. The paper sensors stay empty. |
-| `lpadmin: Raw queues are deprecated and will stop working in a future version of CUPS.` | CUPS 2.4.x note about the monitoring queue the entrypoint creates at start. | Nothing. Printing never goes through CUPS; see [Why lp/the raw queue is not in the data path](./docs/hardware-notes.md). |
+| `Printer device check failed for ...` | Opening the device failed for a reason other than a missing node or a device in use. | Check the device path and permissions; see [`docs/troubleshooting.md`](./docs/troubleshooting.md). |
 | `WARNING: ... is not writable by the unprivileged 'receipt' user` | The app is running as root. | See the container rights row in [Security](#security). |
 | `WARNING: connecting to the MQTT broker without a username and password` | No broker login is set. | Set `MQTT_USERNAME` and `MQTT_PASSWORD`. |
 
@@ -421,8 +425,8 @@ The paper sensors and the availability topic:
 
 | Topic value | It means |
 |---|---|
-| `printer/availability` is `online` | The container is running, its monitoring queue is enabled, and the device file exists. |
-| `printer/availability` is `offline` | The container stopped, or the device file is missing (for example, the printer was unplugged). It does not detect a printer that is plugged in but switched off or jammed. |
+| `printer/availability` is `online` | The container is running and its printer device opens (or is busy with a job). |
+| `printer/availability` is `offline` | The container stopped, or the device file is missing or not accessible (for example, the printer was unplugged). It does not detect a printer that is plugged in but switched off or jammed. |
 | `printer/paper` is `ON` / `OFF` | Paper present / out of paper. |
 | `printer/paper_low` is `ON` / `OFF` | The near-end sensor has tripped / has not. Some printers have no such sensor and always say `OFF`. |
 

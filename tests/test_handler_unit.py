@@ -6,6 +6,7 @@ ghostscript is replaced by a fake subprocess returning canned PBM raster.
 
 import errno
 import json
+import os
 import subprocess
 import threading
 import time
@@ -401,6 +402,46 @@ class TestConnectWithRetry:
         assert h.connect_with_retry(C(), "b", 1, stop=stop,
                                     sleep=lambda d: stop.set()) is False
 
+    def test_reload_mid_retry_dials_the_new_broker_with_new_credentials(self):
+        # A broker/login change saved from the panel while the broker is down
+        # must take effect on the next attempt: target() is re-read, prepare()
+        # re-applies login/TLS/will, and the reload_event stops the backoff.
+        reload_event = threading.Event()
+        state = {"host": "old-host", "port": 1883}
+        dialed, prepared = [], []
+
+        class C:
+            def connect(self, host, port, keepalive):
+                dialed.append((host, port))
+                if host == "old-host":
+                    state.update(host="new-host", port=8883)
+                    reload_event.set()
+                    raise ConnectionRefusedError("broker is down")
+
+        def target():
+            return state["host"], state["port"]
+
+        def prepare():
+            prepared.append(target())
+
+        # first call: dials the old broker, notices the reload, gives up
+        assert h.connect_with_retry(
+            C(), "ignored", 1, stop=threading.Event(),
+            reload_event=reload_event, target=target,
+            prepare=prepare) is False
+        assert dialed == [("old-host", 1883)]
+        assert prepared == [("old-host", 1883)]
+
+        # the caller clears the event and retries; the very next attempt uses
+        # the values the panel just saved
+        reload_event.clear()
+        assert h.connect_with_retry(
+            C(), "ignored", 1, stop=threading.Event(),
+            reload_event=reload_event, target=target,
+            prepare=prepare) is True
+        assert dialed[-1] == ("new-host", 8883)
+        assert prepared[-1] == ("new-host", 8883)
+
 
 # ---------------------------------------------------- DLE-EOT paper query
 # query_paper is device-bound (os.open + select on PRINTER_DEVICE), so it is
@@ -471,6 +512,30 @@ class TestGeneratePdf:
         heights = [h.generate_pdf("T", " ".join(["w"] * n), str(pdf))
                    for n in (1, 150, 800)]
         assert heights[0] < heights[1] <= heights[2]
+
+    def test_long_title_is_truncated_to_the_printable_width(self, tmp_path,
+                                                            monkeypatch):
+        # drawString does not clip and the raster is exactly the page width,
+        # so an uncut title would run off the paper.
+        drawn = []
+        monkeypatch.setattr(
+            h.canvas.Canvas, "drawString",
+            lambda self, x, y, text, *a, **k: drawn.append((x, text)))
+        content_width = (48 - 2 * self.MARGIN) * h.mm
+        h.generate_pdf("W" * 300, "hi", str(tmp_path / "t.pdf"))
+        title_x, title_text = drawn[0]
+        assert title_x == pytest.approx(self.MARGIN * h.mm)
+        assert title_text.endswith("...")
+        assert h.pdfmetrics.stringWidth(title_text, "Helvetica-Bold", 12) \
+            <= content_width
+
+    def test_short_title_is_drawn_unchanged(self, tmp_path, monkeypatch):
+        drawn = []
+        monkeypatch.setattr(
+            h.canvas.Canvas, "drawString",
+            lambda self, x, y, text, *a, **k: drawn.append(text))
+        h.generate_pdf("Receipt", "hi", str(tmp_path / "t.pdf"))
+        assert drawn[0] == "Receipt"
 
 
 # ------------------------------------------------------------------ shutdown
@@ -617,6 +682,68 @@ class TestRejectedMessagesPublished:
         assert jobs == ["a b c"]
 
 
+class TestOversizedPayload:
+    @pytest.fixture
+    def events(self, monkeypatch):
+        seen = []
+        h.shutdown_worker()
+        monkeypatch.setattr(h, "report_event",
+                            lambda *a: seen.append(a))
+        yield seen
+        h.shutdown_worker()
+
+    def test_rejected_before_decode_and_json_parse(self, events, monkeypatch):
+        class HugePayload(bytes):
+            def __len__(self):
+                return h.MAX_PAYLOAD_BYTES + 1
+
+            def decode(self, *a, **k):
+                pytest.fail("oversized payload was decoded")
+
+        monkeypatch.setattr(h.json, "loads",
+                            lambda *a, **k: pytest.fail(
+                                "oversized payload was parsed"))
+        h.on_message(None, None, FakeMsg(HugePayload(b"x")))
+        assert len(events) == 1
+        kind, label, detail, dropped, failed = events[0]
+        assert kind == "failed" and failed == 1 and dropped == 0
+        assert detail == f"payload exceeds {h.MAX_PAYLOAD_BYTES} bytes"
+
+    def test_payload_is_queued_when_under_the_limit(self, events, monkeypatch):
+        jobs = []
+        monkeypatch.setattr(h, "print_job", lambda t, m: jobs.append((t, m)))
+        body = json.dumps({"printer_name": "P", "title": "T",
+                           "message": "m"}).encode()
+        assert len(body) <= h.MAX_PAYLOAD_BYTES
+        h.on_message(None, None, FakeMsg(body))
+        h.flush_jobs()
+        assert jobs == [("T", "m")] and events == []
+
+
+class TestTopicTableIntegrity:
+    def test_every_topic_key_maps_to_a_global(self):
+        import settings_store
+        assert set(h.TOPIC_GLOBALS) == set(settings_store.TOPIC_KEYS)
+        for key, name in h.TOPIC_GLOBALS.items():
+            assert getattr(h, name) == h._CONFIG[key]
+
+    def test_reconnect_keys_cover_login_and_every_topic(self):
+        import settings_store
+        assert set(h.RECONNECT_KEYS) == (
+            {"MQTT_BROKER", "MQTT_USERNAME", "MQTT_PASSWORD"}
+            | set(settings_store.TOPIC_KEYS))
+
+
+class TestNewMqttClient:
+    def test_outbound_queue_is_bounded(self):
+        pytest.importorskip("paho.mqtt.client")
+        client = h.new_mqtt_client()
+        # paho's default is 0 (unbounded): a stalled network thread would let
+        # availability/counter publishes grow memory without limit.
+        assert h.MAX_QUEUED_MESSAGES > 0
+        assert client.max_queued_messages == h.MAX_QUEUED_MESSAGES
+
+
 class TestRateLimit:
     def test_over_limit_dropped_and_reported(self):
         seen = []
@@ -648,6 +775,28 @@ class TestRateLimit:
         assert all(w.submit(lambda: None) for _ in range(50))
         w.flush()
         w.stop(2)
+
+    def test_full_queue_does_not_consume_a_rate_limit_slot(self, monkeypatch):
+        # A job dropped because the queue was full never ran, so it must give
+        # its rate-limit slot back; otherwise a burst would exhaust the next
+        # minute's budget with jobs that were never accepted.
+        now = [1000.0]
+        monkeypatch.setattr(h.time, "monotonic", lambda: now[0])
+        w = h.PrintWorker(1, max_per_minute=3)
+        started, release = threading.Event(), threading.Event()
+        try:
+            assert w.submit(lambda: (started.set(), release.wait(10)))
+            assert started.wait(5)                    # worker busy, queue empty
+            assert w.submit(lambda: None) is True     # queue full now
+            assert w.submit(lambda: None) is False    # dropped: queue full
+            assert len(w._accepted) == 2              # its slot was given back
+            release.set()
+            w.flush()
+            assert w.submit(lambda: None) is True     # budget still has a slot
+            w.flush()
+        finally:
+            release.set()
+            w.stop(2)
 
 
 class TestStartupWarnings:
@@ -763,11 +912,100 @@ class TestEnvRobustness:
         assert "Ignoring invalid CUTTING" in capsys.readouterr().err
 
 
+class TestPrinterDeviceProbe:
+    def test_openable_device_is_online(self):
+        if not os.path.exists("/dev/null"):
+            pytest.skip("/dev/null not available")
+        online, detail = h.printer_device_status("/dev/null")
+        assert online is True and "open OK" in detail
+
+    def test_missing_device_is_offline(self):
+        online, detail = h.printer_device_status("/dev/definitely-not-here")
+        assert online is False and "definitely-not-here" in detail
+
+    def test_unconfigured_device_is_offline(self):
+        assert h.printer_device_status("") == (False, "no PRINTER_DEVICE configured")
+
+    def test_busy_device_counts_as_online(self, monkeypatch):
+        # The paper poll and a print job both hold the node briefly; that is
+        # online, not an outage.
+        def busy(path, flags):
+            raise OSError(errno.EBUSY, "Device busy")
+        monkeypatch.setattr(h.os, "open", busy)
+        assert h.printer_device_status("/dev/usb/lp1")[0] is True
+
+    def test_permission_denied_is_offline_with_the_reason(self, monkeypatch):
+        def denied(path, flags):
+            raise OSError(errno.EACCES, "Permission denied")
+        monkeypatch.setattr(h.os, "open", denied)
+        online, detail = h.printer_device_status("/dev/usb/lp1")
+        assert online is False and "Permission denied" in detail
+
+    def test_unexpected_errno_is_logged_and_offline(self, monkeypatch, capsys):
+        def broken(path, flags):
+            raise OSError(errno.EIO, "Input/output error")
+        monkeypatch.setattr(h.os, "open", broken)
+        assert h.printer_device_status("/dev/usb/lp1")[0] is False
+        assert "Printer device check failed" in capsys.readouterr().out
+
+
+class TestPrintJobPaperSnapshot:
+    """A paper-width change applies to the next job, never mid-job."""
+
+    def test_width_change_between_pdf_and_raster_uses_one_snapshot(
+            self, monkeypatch):
+        monkeypatch.delenv("RASTER_WIDTH_PX", raising=False)
+        seen = []
+
+        def fake_generate(title, message, pdf_path, profile=None):
+            seen.append(("pdf", profile))
+            # The settings watcher switches the global profile while this
+            # job is still running; the running job must not see it.
+            escpos.apply_paper_width(80)
+            return 100.0
+
+        def fake_to_escpos(pdf_path, settings, page_height_pt=None,
+                           profile=None, width_px=None):
+            seen.append(("escpos", profile, width_px))
+            return b"\x1b@\x1b@"
+
+        monkeypatch.setattr(h, "generate_pdf", fake_generate)
+        monkeypatch.setattr(h, "pdf_to_escpos", fake_to_escpos)
+        monkeypatch.setattr(h, "send_raw_to_printer", lambda data: len(data))
+        try:
+            escpos.apply_paper_width(48)
+            h.print_job("Snapshot", "one")
+            assert seen[0][1] is seen[1][1]
+            assert seen[0][1].width_px == 384
+            assert seen[1][2] == 384
+
+            # The next job lays out, rasters and clamps at the new width.
+            seen.clear()
+            h.print_job("Snapshot", "two")
+            assert seen[0][1].width_px == 576
+            assert seen[1][1].width_px == 576
+            assert seen[1][2] == 576
+        finally:
+            escpos.apply_paper_width(48)
+
+    def test_raster_override_is_snapshotted_with_the_profile(self, monkeypatch):
+        monkeypatch.setenv("RASTER_WIDTH_PX", "512")
+        seen = []
+        monkeypatch.setattr(
+            h, "generate_pdf",
+            lambda title, message, path, profile=None: seen.append(profile) or 1.0)
+        monkeypatch.setattr(
+            h, "pdf_to_escpos",
+            lambda path, settings, h=None, profile=None, width_px=None:
+                seen.append(width_px) or b"\x1b@")
+        monkeypatch.setattr(h, "send_raw_to_printer", lambda data: len(data))
+        h.print_job("Override", "x")
+        assert seen[1] == 512
+
+
 class TestAvailabilityPoll:
     @pytest.fixture(autouse=True)
     def _setup(self, monkeypatch):
-        monkeypatch.setattr(h.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
-            returncode=0, stdout="printer P is idle", stderr=""))
         monkeypatch.setattr(h, "query_paper", lambda: None)
         h.SHUTDOWN.clear()
         yield
@@ -775,8 +1013,9 @@ class TestAvailabilityPoll:
         time.sleep(0.05)
         h.SHUTDOWN.clear()
 
-    def _first_publish(self, monkeypatch, device_exists):
-        monkeypatch.setattr(h.os.path, "exists", lambda p: device_exists)
+    def _first_publish(self, monkeypatch, online):
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (online, "probe"))
         c = RecordingClient()
         h.publish_availability(c, interval=60)
         deadline = time.time() + 3
@@ -791,7 +1030,8 @@ class TestAvailabilityPoll:
         assert self._first_publish(monkeypatch, True) == "online"
 
     def test_publish_error_does_not_end_the_thread(self, monkeypatch, capsys):
-        monkeypatch.setattr(h.os.path, "exists", lambda p: True)
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "probe"))
         attempts = []
 
         class Failing:

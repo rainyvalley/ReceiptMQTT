@@ -16,9 +16,11 @@ try:
     from reportlab.pdfgen import canvas
     from reportlab.lib.pagesizes import mm
     from reportlab.pdfbase import pdfmetrics
+    from reportlab.lib.utils import simpleSplit
 except ImportError:  # pipeline unit use without reportlab installed
     canvas = None
     pdfmetrics = None
+    simpleSplit = None
     mm = 2.834645669  # points per mm, reportlab's conversion
 import json
 import queue
@@ -41,20 +43,19 @@ def _paper_width(config):
     return escpos.paper_width_mm({"PAPER_WIDTH_MM": config["PAPER_WIDTH_MM"]})
 
 
+def _raster_width(profile):
+    """Raster width for one job: RASTER_WIDTH_PX override, else the profile.
+
+    Snapshotting this together with the paper profile keeps the PDF page,
+    the ghostscript -g width and the ESC/POS band cap on one paper width;
+    apply_runtime_settings() may change the globals on another thread.
+    """
+    return _env_int("RASTER_WIDTH_PX", profile.width_px)
+
+
 def _env_int(name, default, minimum=1):
     """Integer env var; unset, junk or below-minimum values fall back to the default."""
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        print(f"Ignoring invalid {name}={raw!r}; using {default}")
-        return default
-    if value < minimum:
-        print(f"Ignoring {name}={value} (minimum {minimum}); using {default}")
-        return default
-    return value
+    return settings_store.env_int(name, default, minimum)
 
 
 def _env_bool(name, default=False, env=None):
@@ -74,18 +75,31 @@ def _env_bool(name, default=False, env=None):
 # Broker, login, printer device and paper width come from the panel settings
 # file, with environment variables (Compose/.env) taking precedence. The
 # panel can change them at runtime; see apply_runtime_settings().
+# Topic setting -> module global. MQTT_TOPIC is the command topic itself; the
+# others follow the `<suffix>_topic` naming. Both this table and RECONNECT_KEYS
+# are derived from settings_store.TOPIC_KEYS so a new topic cannot be added in
+# one place and forgotten in another.
+TOPIC_GLOBALS = {
+    "MQTT_TOPIC": "topic",
+    **{key: f"{suffix}_topic"
+       for key, suffix in settings_store.TOPIC_SUFFIXES.items()
+       if key != "MQTT_TOPIC"},
+}
+
+# Keys whose change needs a new broker connection rather than just new
+# values for the next job: login details, and the topics (the subscription,
+# the last will and the retained availability move with them).
+RECONNECT_KEYS = ("MQTT_BROKER", "MQTT_USERNAME", "MQTT_PASSWORD",
+                  *settings_store.TOPIC_KEYS)
+
 _CONFIG = settings_store.effective()
 broker = _CONFIG["MQTT_BROKER"]
 username = _CONFIG["MQTT_USERNAME"] or None
 password = _CONFIG["MQTT_PASSWORD"] or None
-topic = _CONFIG["MQTT_TOPIC"]
-availability_topic = _CONFIG["MQTT_AVAILABILITY_TOPIC"]
-last_error_topic = _CONFIG["MQTT_LAST_ERROR_TOPIC"]
-dropped_total_topic = _CONFIG["MQTT_DROPPED_TOTAL_TOPIC"]
-failed_total_topic = _CONFIG["MQTT_FAILED_TOTAL_TOPIC"]
-paper_topic = _CONFIG["MQTT_PAPER_TOPIC"]
-paper_low_topic = _CONFIG["MQTT_PAPER_LOW_TOPIC"]
 printer_device = _CONFIG["PRINTER_DEVICE"]
+for _key, _global in TOPIC_GLOBALS.items():
+    globals()[_global] = _CONFIG[_key]
+del _key, _global
 escpos.apply_paper_width(_paper_width(_CONFIG))
 
 # Home Assistant MQTT discovery: every value the app publishes becomes a
@@ -113,10 +127,26 @@ def discovery_node(topic_value=None):
     return re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_") or "printer"
 
 
+# One prefix owns every Home Assistant discovery topic and id, so the panel's
+# ACL hint and the published configs cannot drift apart.
+DISCOVERY_ID_PREFIX = "receiptmqtt"
+
+
+def discovery_object_id(node=None):
+    """Discovery identity for one instance, e.g. ``receiptmqtt_printer_commands``."""
+    return f"{DISCOVERY_ID_PREFIX}_{node or discovery_node()}"
+
+
+def discovery_acl(node=None):
+    """Broker ACL line this instance needs to publish its discovery configs."""
+    return (f"topic write {HA_DISCOVERY_PREFIX}/+/"
+            f"{discovery_object_id(node)}/+/config")
+
+
 def discovery_topics(node=None):
     """The retained discovery config topics for one instance prefix."""
-    node = node or discovery_node()
-    return [f"{HA_DISCOVERY_PREFIX}/{component}/receiptmqtt_{node}/{key}/config"
+    object_id = discovery_object_id(node)
+    return [f"{HA_DISCOVERY_PREFIX}/{component}/{object_id}/{key}/config"
             for component, key in DISCOVERY_ENTITIES]
 
 
@@ -133,9 +163,9 @@ DISCOVERY_ENTITIES = (
 
 def discovery_messages():
     """(topic, payload) retained Home Assistant discovery configs."""
-    node = discovery_node()
+    object_id = discovery_object_id()
     device = {
-        "identifiers": [f"receiptmqtt_{node}"],
+        "identifiers": [object_id],
         "name": HA_DEVICE_NAME,
         "manufacturer": "PrintMQTTify",
         "model": "ReceiptMQTT",
@@ -170,7 +200,7 @@ def discovery_messages():
     for component, key, name, state_topic, extra, availability in entities:
         payload = {
             "name": name,
-            "unique_id": f"receiptmqtt_{node}_{key}",
+            "unique_id": f"{object_id}_{key}",
             "state_topic": state_topic,
             "device": device,
         }
@@ -178,7 +208,7 @@ def discovery_messages():
         if availability is not None:
             payload["availability"] = [availability]
         config_topic = (f"{HA_DISCOVERY_PREFIX}/{component}/"
-                        f"receiptmqtt_{node}/{key}/config")
+                        f"{object_id}/{key}/config")
         messages.append((config_topic, payload))
     return messages
 
@@ -191,25 +221,6 @@ RASTER_DPI_X = _env_int("RASTER_DPI_X", 203)
 RASTER_DPI_Y = _env_int("RASTER_DPI_Y", 203)
 RASTER_WIDTH_PX = _env_int("RASTER_WIDTH_PX", escpos.PAPER_WIDTH_PX)
 RASTER_HEIGHT_PX = _env_int("RASTER_HEIGHT_PX", 480)
-
-# Keys whose change needs a new broker connection rather than just new
-# values for the next job: login details, and the topics (the subscription,
-# the last will and the retained availability move with them).
-RECONNECT_KEYS = ("MQTT_BROKER", "MQTT_USERNAME", "MQTT_PASSWORD",
-                  "MQTT_TOPIC", "MQTT_AVAILABILITY_TOPIC", "MQTT_PAPER_TOPIC",
-                  "MQTT_PAPER_LOW_TOPIC", "MQTT_LAST_ERROR_TOPIC",
-                  "MQTT_DROPPED_TOTAL_TOPIC", "MQTT_FAILED_TOTAL_TOPIC")
-
-# Topic setting -> module global.
-TOPIC_GLOBALS = {
-    "MQTT_TOPIC": "topic",
-    "MQTT_AVAILABILITY_TOPIC": "availability_topic",
-    "MQTT_PAPER_TOPIC": "paper_topic",
-    "MQTT_PAPER_LOW_TOPIC": "paper_low_topic",
-    "MQTT_LAST_ERROR_TOPIC": "last_error_topic",
-    "MQTT_DROPPED_TOTAL_TOPIC": "dropped_total_topic",
-    "MQTT_FAILED_TOTAL_TOPIC": "failed_total_topic",
-}
 
 
 def apply_runtime_settings(env=None, client=None):
@@ -278,11 +289,9 @@ PAPER_QUERY = b"\x10\x04\x04"
 POLL_TIMEOUT = 0.25       # select wait per attempt
 POLL_ATTEMPTS = 3         # <=0.75s total hold; jobs hitting EBUSY retry
 
-# Subprocess ceilings. gs runs on the print worker thread and lpstat on the
-# availability thread: without a timeout a wedged child blocks either one
-# forever (keepalive lost / availability frozen at its last value).
+# Subprocess ceiling. gs runs on the print worker thread: without a timeout a
+# wedged child blocks the worker forever (every later receipt stuck behind it).
 GS_TIMEOUT = 60
-LPSTAT_TIMEOUT = 10
 
 
 # Broker connection. Defaults are the historical behaviour: plain TCP 1883.
@@ -295,6 +304,30 @@ def _broker_port():
 
 
 broker_port = _broker_port()
+
+
+def new_mqtt_client():
+    """A paho client using the version-1 callback convention.
+
+    paho-mqtt 2.x wants CallbackAPIVersion as the first argument; 1.x (what
+    the Alpine image ships) does not know it. The web panel reuses this so a
+    test print goes through the same client setup as the handler.
+
+    The outbound queue is bounded: paho's default of 0 is unbounded, so a
+    stalled network thread plus a steady stream of availability publishes
+    would grow memory without limit. publish() returns MQTT_ERR_QUEUE_SIZE
+    once the bound is reached, which _safe_publish() reports.
+    """
+    if mqtt is None:
+        raise RuntimeError("paho-mqtt is not installed")
+    try:
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1,
+                             protocol=mqtt.MQTTv311)
+    except AttributeError:
+        # paho 1.x: VERSION1 does not exist / argument not accepted
+        client = mqtt.Client(protocol=mqtt.MQTTv311)
+    client.max_queued_messages = MAX_QUEUED_MESSAGES
+    return client
 
 
 def configure_tls(client, env=None):
@@ -321,6 +354,8 @@ def configure_tls(client, env=None):
 # Jobs waiting behind the one being printed. When full, the NEWEST message
 # is dropped (and counted) so the MQTT network thread never blocks.
 PRINT_QUEUE_SIZE = _env_int("PRINT_QUEUE_SIZE", 16)
+# Bounded paho outbound queue (paho's 0 means unbounded).
+MAX_QUEUED_MESSAGES = _env_int("MAX_QUEUED_MESSAGES", 256)
 # Jobs accepted per rolling minute; the rest are dropped and reported. Keeps a
 # flood of messages from tying up the printer and ghostscript for hours.
 MAX_JOBS_PER_MINUTE = _env_int("MAX_JOBS_PER_MINUTE", 30)
@@ -344,13 +379,58 @@ def _safe_publish(topic_, payload, retain=True, qos=1):
     if client is None:
         return
     try:
-        client.publish(topic_, payload, qos=qos, retain=retain)
+        info = client.publish(topic_, payload, qos=qos, retain=retain)
+        rc = getattr(info, "rc", 0)
+        if rc not in (0, None):
+            if mqtt is not None and rc == mqtt.MQTT_ERR_QUEUE_SIZE:
+                print(f"Could not publish to {topic_}: outbound queue full "
+                      f"(MAX_QUEUED_MESSAGES={MAX_QUEUED_MESSAGES})")
+            else:
+                print(f"Could not publish to {topic_}: error {rc}")
     except Exception as e:
         print(f"Could not publish to {topic_}: {e}")
 
 
-def publish_counters(dropped, failed):
-    """Retained running totals (since process start) for HA sensors."""
+COUNTER_PUBLISH_INTERVAL = 1.0   # seconds between retained counter updates
+_COUNTER_LOCK = threading.Lock()
+_COUNTER_STATE = {"client": None, "published_at": 0.0, "dropped": 0,
+                  "failed": 0, "dirty": False}
+
+
+def publish_counters(dropped, failed, force=False):
+    """Retained running totals (since process start) for HA sensors.
+
+    A flood of drops would otherwise mean two retained publishes per drop.
+    Updates are coalesced to at most one per second per client - the first
+    always goes out at once - and the availability poll re-publishes the
+    latest values, so the sensors still converge on the true totals.
+    """
+    client = _CLIENT
+    now = time.monotonic()
+    with _COUNTER_LOCK:
+        state = _COUNTER_STATE
+        state["dropped"], state["failed"] = dropped, failed
+        if (not force and client is state["client"]
+                and now - state["published_at"] < COUNTER_PUBLISH_INTERVAL):
+            state["dirty"] = True
+            return
+        state["client"] = client
+        state["published_at"] = now
+        state["dirty"] = False
+    _safe_publish(dropped_total_topic, str(dropped))
+    _safe_publish(failed_total_topic, str(failed))
+
+
+def flush_counters():
+    """Publish counter values held back by the coalescing window, if any."""
+    with _COUNTER_LOCK:
+        state = _COUNTER_STATE
+        if not state["dirty"]:
+            return
+        dropped, failed = state["dropped"], state["failed"]
+        state["dirty"] = False
+        state["client"] = _CLIENT
+        state["published_at"] = time.monotonic()
     _safe_publish(dropped_total_topic, str(dropped))
     _safe_publish(failed_total_topic, str(failed))
 
@@ -432,29 +512,50 @@ _AVAIL_LOCK = threading.Lock()
 LAST_AVAILABILITY = "online"
 
 
-def publish_availability(client, interval=60):
-    """Publish printer availability periodically."""
-    printer_name = os.getenv("PRINTER_NAME") or "ReceiptPrinter"
+def printer_device_status(path=None):
+    """(online, detail) for the printer device right now.
 
+    Opening is the probe. A missing node (unplugged USB), a permission the
+    app user lacks, or a driver that refuses the open all mean "offline".
+    EBUSY/EAGAIN means the node is there but held (a print job, or our own
+    paper poll), so that counts as online - reporting "offline" for the
+    length of every receipt would flap availability.
+
+    Nothing is written, so a regular-file PRINTER_DEVICE (the smoke-test
+    path) is left untouched apart from the open/close.
+    """
+    path = printer_device if path is None else path
+    if not path:
+        return False, "no PRINTER_DEVICE configured"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno in (errno.EBUSY, errno.EAGAIN):
+            return True, f"{path} is busy (in use)"
+        if e.errno not in (errno.ENOENT, errno.ENODEV, errno.ENXIO,
+                           errno.EACCES):
+            print(f"Printer device check failed for {path}: {e}")
+        return False, f"{path}: {e.strerror or e}"
+    else:
+        os.close(fd)
+        return True, f"{path} open OK"
+
+
+def probe_printer_device(path=None):
+    """True when printer_device_status() says the device is usable."""
+    return printer_device_status(path)[0]
+
+
+def publish_availability(client, interval=60):
+    """Publish printer availability periodically.
+
+    Availability is the device probe alone: CUPS is not part of the image or
+    the data path (the ESC/POS bytes go straight to PRINTER_DEVICE), so
+    lpstat would only add a dependency that can disagree with reality.
+    """
     def check_printer():
-        """"online" or "offline": CUPS queue enabled AND device node present."""
-        try:
-            result = subprocess.run(["lpstat", "-p", printer_name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                    timeout=LPSTAT_TIMEOUT)
-            if result.returncode != 0:
-                print(f"lpstat failed rc={result.returncode}: {result.stderr.strip()}")
-                return "offline"
-            if not result.stdout.strip() or "disabled" in result.stdout:
-                return "offline"
-        except Exception as e:
-            print(f"Error checking printer status: {e}")
-            return "offline"
-        # The CUPS queue stays enabled when the USB printer is unplugged; the
-        # device node is what disappears.
-        if printer_device and not os.path.exists(printer_device):
-            return "offline"
-        # "processing" counts as online; only "disabled" means down
-        return "online"
+        """"online" or "offline" from the printer device itself."""
+        return "online" if probe_printer_device() else "offline"
 
     def poll_once(state):
         global LAST_AVAILABILITY
@@ -493,6 +594,9 @@ def publish_availability(client, interval=60):
                 print(f"Publishing paper_low: {low_payload}")
                 state["low"] = low
             client.publish(paper_low_topic, low_payload, qos=1, retain=True)
+        # The counters are coalesced to one publish per second; an event
+        # burst that ended inside that window is flushed on this cadence.
+        flush_counters()
         return True
 
     def publish_status():
@@ -536,25 +640,76 @@ def graceful_shutdown(client, publish_timeout=2):
 
 CONNECT_BACKOFF_START = 1.0
 CONNECT_BACKOFF_MAX = 30.0
+RECONNECT_POLL = 0.5       # seconds between reload checks while backing off
 
 
-def connect_with_retry(client, host, port, keepalive=60, stop=None, sleep=None):
+def apply_connection_settings(client):
+    """Re-apply login, TLS and the last will from the current settings.
+
+    paho reads them when it builds the CONNECT packet, so this must run
+    before every connect attempt: a broker or login change saved from the
+    panel is otherwise only used by the next container start.
+    """
+    if username and password:
+        client.username_pw_set(username, password)
+    else:
+        client.username_pw_set(None)
+    configure_tls(client)
+    client.will_set(availability_topic, "offline", qos=1, retain=True)
+
+
+def current_broker():
+    """(host, port) to dial now; the port is re-read from the environment."""
+    global broker_port
+    broker_port = _broker_port()
+    return broker, broker_port
+
+
+def connect_with_retry(client, host, port, keepalive=60, stop=None, sleep=None,
+                       reload_event=None, target=None, prepare=None):
     """client.connect() until it works, with doubling backoff (capped).
 
-    Returns True once connected, False if shutdown was requested first.
-    The wait is on the SHUTDOWN event so SIGTERM interrupts it at once.
+    `target` (optional) returns the (host, port) to dial and is called before
+    every attempt, so a broker changed from the panel is picked up without a
+    restart; `prepare` (optional) re-applies login/TLS/will first. When
+    `reload_event` is set - on the next attempt or during a backoff wait -
+    this returns False at once and the caller re-reads the settings and
+    calls it again.
+
+    Returns True once connected, False if shutdown was requested or a reload
+    interrupted the wait.
     """
     stop = SHUTDOWN if stop is None else stop
     wait = stop.wait if sleep is None else sleep
     delay = CONNECT_BACKOFF_START
     while not stop.is_set():
+        if reload_event is not None and reload_event.is_set():
+            return False
+        host_, port_ = (target() if target is not None else (host, port))
+        if prepare is not None:
+            try:
+                prepare()
+            except Exception as e:
+                print(f"Could not apply the new connection settings yet: {e}")
         try:
-            client.connect(host, port, keepalive)
+            client.connect(host_, port_, keepalive)
             return True
         except Exception as e:
-            print(f"Cannot reach MQTT broker {host}:{port}: {e}; "
+            print(f"Cannot reach MQTT broker {host_}:{port_}: {e}; "
                   f"retrying in {delay:g}s")
-            wait(delay)
+            if sleep is not None:
+                wait(delay)
+            elif reload_event is None:
+                wait(delay)
+            else:
+                # Sleep in slices: a 30 s backoff must not delay a panel
+                # change (or SIGTERM) by more than RECONNECT_POLL seconds.
+                deadline = time.monotonic() + delay
+                while not stop.is_set() and not reload_event.is_set():
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    stop.wait(min(RECONNECT_POLL, left))
             delay = min(delay * 2, CONNECT_BACKOFF_MAX)
     return False
 
@@ -657,20 +812,19 @@ def on_connect(client, userdata, flags, rc):
             if not SHUTDOWN.is_set():
                 client.publish(availability_topic, LAST_AVAILABILITY,
                                qos=1, retain=True)
-        # Make the retained counters exist (0) so HA sensors resolve at once.
+        # Make the retained counters exist (0) so HA sensors resolve at once;
+        # force past the coalescing window so a reconnect always republishes.
         worker = get_worker()
-        publish_counters(worker.dropped, worker.failed)
+        publish_counters(worker.dropped, worker.failed, force=True)
         # Start publishing availability - ONCE. paho calls on_connect again
         # on every auto-reconnect; spawning the thread here would accumulate
         # duplicate 60s pollers per outage (and multiply device openers).
         if AVAILABILITY_THREAD is None or not AVAILABILITY_THREAD.is_alive():
             AVAILABILITY_THREAD = publish_availability(client)
     else:
-        reasons = {1: "unacceptable protocol version", 2: "identifier rejected",
-                   3: "server unavailable", 4: "bad username or password",
-                   5: "not authorized"}
-        print(f"Failed to connect, return code {rc} "
-              f"({reasons.get(rc, 'unknown reason')})")
+        reason = (mqtt.connack_string(rc) if mqtt is not None
+                  else "unknown reason")
+        print(f"Failed to connect, return code {rc} ({reason})")
 
 
 
@@ -721,7 +875,8 @@ class PrintWorker:
         Never blocks. Starts the worker on first use.
         """
         self.start()
-        if not self._rate_ok():
+        token = self._rate_check()
+        if token is False:
             with self._lock:
                 self.dropped += 1
                 total = self.dropped
@@ -733,6 +888,9 @@ class PrintWorker:
             self._queue.put_nowait(job)
             return True
         except queue.Full:
+            # The job never queued, so give its rate-limit slot back: a full
+            # queue must not consume the next minute's budget.
+            self._rate_rollback(token)
             with self._lock:
                 self.dropped += 1
                 total = self.dropped
@@ -741,10 +899,15 @@ class PrintWorker:
             self._report("dropped", label, "")
             return False
 
-    def _rate_ok(self):
-        """Sliding one-minute window; records the job when it is accepted."""
+    def _rate_check(self):
+        """Take a slot in the one-minute window; returns a rollback token.
+
+        False means the limit rejected the job, None means no limit applies,
+        else the token is the recorded timestamp, for _rate_rollback() when
+        queueing the job fails.
+        """
         if self._max_per_minute <= 0:
-            return True
+            return None
         now = time.monotonic()
         with self._lock:
             while self._accepted and now - self._accepted[0] > 60:
@@ -752,7 +915,21 @@ class PrintWorker:
             if len(self._accepted) >= self._max_per_minute:
                 return False
             self._accepted.append(now)
-            return True
+            return now
+
+    def _rate_rollback(self, token):
+        """Give back the slot taken by _rate_check when the queue was full."""
+        if token is None:
+            return
+        with self._lock:
+            try:
+                self._accepted.remove(token)
+            except ValueError:
+                pass
+
+    def _rate_ok(self):
+        """Sliding one-minute window; records the job when it is accepted."""
+        return self._rate_check() is not False
 
     def reject(self, label, detail):
         """Count and publish a message that was refused before queueing."""
@@ -837,6 +1014,10 @@ def shutdown_worker(timeout=SHUTDOWN_JOIN_TIMEOUT):
 
 MAX_TITLE_CHARS = 200
 MAX_MESSAGE_CHARS = 65536    # MQTT intake cap: one line ≈ 19pt of page
+# Refuse anything this large before decoding it: MAX_MESSAGE_CHARS plus the
+# JSON envelope is far below 1 MiB, and decode/json.loads must not run for a
+# payload the app would truncate anyway.
+MAX_PAYLOAD_BYTES = 1024 * 1024
 
 def on_message(client, userdata, msg):
     """Callback for when a message is received."""
@@ -851,7 +1032,15 @@ def on_message(client, userdata, msg):
     if getattr(msg, "retain", False):
         print(f"Ignoring retained message on topic {msg.topic}")
         return
-    payload_text = msg.payload.decode(errors="ignore")
+    payload_bytes = getattr(msg, "payload", b"") or b""
+    if len(payload_bytes) > MAX_PAYLOAD_BYTES:
+        # Reject before decode/json.loads and before any topic/text derived
+        # from the payload is published; only the generic counters report it.
+        get_worker().reject("", f"payload exceeds {MAX_PAYLOAD_BYTES} bytes")
+        print(f"Ignoring {len(payload_bytes)}-byte message on topic "
+              f"{msg.topic} (limit {MAX_PAYLOAD_BYTES})")
+        return
+    payload_text = payload_bytes.decode(errors="ignore")
     print(f"Received message on topic {msg.topic}")
     try:
         payload = json.loads(payload_text)
@@ -910,50 +1099,58 @@ def break_word(word, max_width, font="Helvetica", size=10):
     return chunks
 
 
-def generate_pdf(title, message, pdf_path):
-    """Generate a PDF optimized for thermal receipt printers."""
+def fit_title(title, max_width, font="Helvetica-Bold", size=12):
+    """Title cut to max_width points, with a trailing ellipsis if it does not fit.
+
+    drawString does not clip, and the raster is exactly the page width, so a
+    long title would run off the paper (and past the printable head).
+    """
+    if pdfmetrics.stringWidth(title, font, size) <= max_width:
+        return title
+    ellipsis = "..."
+    if pdfmetrics.stringWidth(ellipsis, font, size) > max_width:
+        return ""
+    low, high = 0, len(title)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if pdfmetrics.stringWidth(title[:middle] + ellipsis, font, size) <= max_width:
+            low = middle
+        else:
+            high = middle - 1
+    return title[:low].rstrip() + ellipsis
+
+
+def generate_pdf(title, message, pdf_path, profile=None):
+    """Generate a PDF optimized for thermal receipt printers.
+
+    profile is the paper profile snapshotted for this job (see print_job);
+    omitting it reads the active profile once. Passing one keeps the PDF
+    layout and the ESC/POS raster on the same paper even if the panel saves
+    a new width while the job is running.
+    """
     # Lay the page out to the printable area, not the roll width: 48 mm paper
     # gives 384 px, a "58 mm" roll also gives 384 px (48 mm printable) and an
     # 80 mm roll gives 576 px (72 mm printable) at 203 dpi. Using the roll
     # width here would push the right margin past the raster and clip it.
-    page_width = escpos.PRINT_AREA_MM * mm
+    if profile is None:
+        profile = escpos.current_paper_profile()
+    page_width = profile.print_area_mm * mm
     margin = 5 * mm  # Margins for the receipt
     content_width = page_width - (2 * margin)
 
-    # Split message into wrapped lines based on content width
+    # Split message into wrapped lines based on content width. reportlab's
+    # simpleSplit does the greedy word wrap; a chunk that is still wider
+    # than the line (one unbreakable word) is hard-broken with break_word.
     lines = []
     for part in message.split('\n'):
-        words = part.split()
-        if not words:
+        if not part.strip():
             lines.append("")   # keep blank lines as real vertical gaps
             continue
-        current_line = ""
-
-        for word in words:
-            # A word wider than the whole line would overflow the right
-            # margin: hard-break it into line-sized chunks.
-            if pdfmetrics.stringWidth(word, "Helvetica", 10) > content_width:
-                if current_line:
-                    lines.append(current_line)
-                pieces = break_word(word, content_width)
-                lines.extend(pieces[:-1])
-                current_line = pieces[-1]
-                continue
-            # Check if adding the next word exceeds the width
-            test_line = f"{current_line} {word}".strip()
-            text_width = pdfmetrics.stringWidth(test_line, "Helvetica", 10)
-
-            if text_width <= content_width:
-                current_line = test_line
+        for line in simpleSplit(part.strip(), "Helvetica", 10, content_width):
+            if pdfmetrics.stringWidth(line, "Helvetica", 10) <= content_width:
+                lines.append(line)
             else:
-                # Line is too long, add the current line to lines and start a new one
-                if current_line:   # first word too wide: no phantom blank line
-                    lines.append(current_line)
-                current_line = word
-
-        # Append the final line if it exists
-        if current_line:
-            lines.append(current_line)
+                lines.extend(break_word(line, content_width))
 
     # Nothing below the raster cap is ever printed, so stop here: a huge
     # message must not make a huge PDF for ghostscript to chew on.
@@ -975,7 +1172,10 @@ def generate_pdf(title, message, pdf_path):
 
     # Title Section
     c.setFont("Helvetica-Bold", 12)
-    c.drawString(margin, y, title)
+    fitted_title = fit_title(title, content_width)
+    if fitted_title != title:
+        print(f"Title truncated to fit the printable width: {fitted_title!r}")
+    c.drawString(margin, y, fitted_title)
 
     # Divider
     y -= line_height
@@ -997,7 +1197,8 @@ def generate_pdf(title, message, pdf_path):
     return page_height
 
 
-def pdf_to_escpos(pdf_path, settings, page_height_pt=None):
+def pdf_to_escpos(pdf_path, settings, page_height_pt=None, profile=None,
+                  width_px=None):
     """Rasterize a PDF with ghostscript pbmraw and encode it as ESC/POS.
 
     pbmraw emits packed 1 bpp rows, black = 1 - the same bit order and
@@ -1008,7 +1209,15 @@ def pdf_to_escpos(pdf_path, settings, page_height_pt=None):
     to -g and would silently clip any receipt taller than the fixed
     480-line (60 mm) default. Falls back to RASTER_HEIGHT_PX when unset
     (e.g. scripts/smoke_test.sh calls this with two arguments).
+
+    profile and width_px are the per-job paper snapshot (see print_job); when
+    omitted the active profile and the configured RASTER_WIDTH_PX are read
+    once. The same snapshot must be used for the PDF and this stage.
     """
+    if profile is None:
+        profile = escpos.current_paper_profile()
+    if width_px is None:
+        width_px = _raster_width(profile)
     height_px = RASTER_HEIGHT_PX
     if page_height_pt is not None:
         height_px = (int(page_height_pt) * RASTER_DPI_Y) // 72 + 4
@@ -1021,7 +1230,7 @@ def pdf_to_escpos(pdf_path, settings, page_height_pt=None):
             ["gs", "-dQUIET", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dNOPROMPT",
              "-sOutputFile=%stdout",
              "-sDEVICE=pbmraw", f"-r{RASTER_DPI_X}x{RASTER_DPI_Y}",
-             f"-g{RASTER_WIDTH_PX}x{height_px}",
+             f"-g{width_px}x{height_px}",
              # -dFIXEDMEDIA: pins the device to -g; without it gs resizes
              # the device to the PDF page, breaking the 384 px width.
              "-dFIXEDMEDIA",
@@ -1035,7 +1244,7 @@ def pdf_to_escpos(pdf_path, settings, page_height_pt=None):
         stderr = (e.stderr or b"").decode(errors="ignore").strip()
         raise RuntimeError(f"gs failed rc={e.returncode}: "
                            f"{stderr[-500:] or '(no stderr)'}") from e
-    out, _pages = escpos.render_all(gs.stdout, settings)
+    out, _pages = escpos.render_all(gs.stdout, settings, profile)
     return out
 
 
@@ -1099,13 +1308,22 @@ def send_raw_to_printer(escpos_bytes):
 
 def print_job(title, message):
     """Full pipeline for one MQTT message: PDF, raster, ESC/POS, device."""
+    # One snapshot per job. The settings watcher calls
+    # apply_runtime_settings() on another thread, which switches the ESC/POS
+    # paper profile; without this a save mid-job could lay the PDF out for
+    # one width and rasterise/clamp it for another (a garbled or clipped
+    # receipt). Everything below uses the snapshot, so the change applies to
+    # the next job instead.
+    profile = escpos.current_paper_profile()
+    width_px = _raster_width(profile)
     settings = escpos.EscposSettings.from_env(settings_store.runtime_env())
 
     fd, pdf_path = tempfile.mkstemp(prefix="print_job_", suffix=".pdf")
     os.close(fd)
     try:
-        page_height_pt = generate_pdf(title, message, pdf_path)
-        escpos_bytes = pdf_to_escpos(pdf_path, settings, page_height_pt)
+        page_height_pt = generate_pdf(title, message, pdf_path, profile)
+        escpos_bytes = pdf_to_escpos(pdf_path, settings, page_height_pt,
+                                     profile=profile, width_px=width_px)
     finally:
         try:
             os.unlink(pdf_path)
@@ -1150,37 +1368,19 @@ def announce_online(worker=None):
 
 
 if __name__ == "__main__":
-    # paho-mqtt 2.x makes CallbackAPIVersion a required first argument; 1.x
-    # (what Alpine ships) does not know it. Pick the calling convention from
-    # what actually imported.
-    if mqtt is not None:
-        try:
-            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1,
-                                 protocol=mqtt.MQTTv311)
-        except AttributeError:
-            # paho 1.x: VERSION1 does not exist / argument not accepted
-            client = mqtt.Client(protocol=mqtt.MQTTv311)
-    else:
-        client = None
+    client = None if mqtt is None else new_mqtt_client()
 
     for line in startup_warnings():
         print(line)
     if HA_DISCOVERY:
-        prefix = f"receiptmqtt_{discovery_node()}"
-        print(f"Home Assistant discovery prefix: {prefix} "
-              f"(broker ACL needs: topic write {HA_DISCOVERY_PREFIX}/+/"
-              f"{prefix}/+/config)")
-    if username and password:
-        client.username_pw_set(username, password)
-    configure_tls(client)
+        print(f"Home Assistant discovery prefix: {discovery_object_id()} "
+              f"(broker ACL needs: {discovery_acl()})")
+    if client is not None:
+        apply_connection_settings(client)
     _CLIENT = client
 
     client.on_connect = on_connect
     client.on_message = on_message
-    # LWT: if the container dies without a disconnect packet, the broker
-    # flips the retained availability to offline so HA's offline alert
-    # (README) can actually fire instead of the stale "online" standing.
-    client.will_set(availability_topic, "offline", qos=1, retain=True)
 
     # docker stop -> SIGTERM -> graceful_shutdown() on a helper thread ->
     # loop_forever() returns and the cleanup below runs.
@@ -1193,7 +1393,24 @@ if __name__ == "__main__":
 
     try:
         announced = False
-        while connect_with_retry(client, broker, broker_port, 60):
+        while True:
+            if reload_event.is_set():
+                reload_event.clear()
+                apply_connection_settings(client)
+                print("Reconnecting with the settings from the control panel...")
+            if SHUTDOWN.is_set():
+                break
+            # current_broker() re-reads host and port before every attempt,
+            # and apply_connection_settings() re-applies login/TLS/will, so a
+            # broker change made while the broker was down is still used.
+            if not connect_with_retry(
+                    client, broker, broker_port, 60,
+                    reload_event=reload_event,
+                    target=current_broker,
+                    prepare=lambda: apply_connection_settings(client)):
+                if reload_event.is_set():
+                    continue   # settings changed mid-wait: re-read and redial
+                break          # shutdown
             if not announced:
                 announced = True
                 announce_online()
@@ -1203,22 +1420,12 @@ if __name__ == "__main__":
                 if not reload_event.is_set():
                     raise
                 # paho can raise when disconnect() lands while its reader is
-                # between select() and recv(). The reconnect below opens a
+                # between select() and recv(). The next iteration opens a
                 # fresh socket, so treat it as the end of this connection.
                 print(f"MQTT loop stopped for the settings change ({e}).")
             if not reload_event.is_set():
                 # Not a settings change: the shutdown path disconnected us.
                 break
-            reload_event.clear()
-            if username and password:
-                client.username_pw_set(username, password)
-            else:
-                client.username_pw_set(None)
-            configure_tls(client)
-            # The last will is only used on the next CONNECT, so set it from
-            # the (possibly changed) availability topic before reconnecting.
-            client.will_set(availability_topic, "offline", qos=1, retain=True)
-            print("Reconnecting with the settings from the control panel...")
     except Exception as e:
         print(f"Failed to start MQTT handler: {e}")
         raise SystemExit(1)

@@ -15,6 +15,10 @@ the same default values the stock zj58 PPD marked as default.
 import io
 import os
 import sys
+import threading
+from collections import namedtuple
+
+import settings_store
 
 ESC = 0x1B
 GS = 0x1D
@@ -37,6 +41,37 @@ PAPER_PROFILES = {
     80: (72, 576, 72),
 }
 
+# Immutable per-width view of a PAPER_PROFILES entry. A render takes one of
+# these once and keeps using it, so a paper-width change from the panel (in
+# the same process, on another thread) cannot alter a job that is already
+# being laid out or rasterised.
+PaperProfile = namedtuple(
+    "PaperProfile", "width_mm print_area_mm width_px max_width_bytes")
+
+# Guards the four paper globals below. Held briefly and never while a job is
+# rendering, so a panel save cannot block on a slow printer.
+_PROFILE_LOCK = threading.Lock()
+
+
+def paper_profile(mm):
+    """Immutable profile for one paper width (48, 58 or 80)."""
+    if mm not in PAPER_PROFILES:
+        raise ValueError(f"unsupported paper width {mm!r}")
+    area, px, max_bytes = PAPER_PROFILES[mm]
+    return PaperProfile(mm, area, px, max_bytes)
+
+
+def current_paper_profile():
+    """Snapshot the profile that is active right now.
+
+    apply_paper_width() writes all four module globals under a lock; this
+    returns them as one immutable value, so callers never see a half-applied
+    switch (for example the new width with the old byte cap).
+    """
+    with _PROFILE_LOCK:
+        return PaperProfile(PAPER_WIDTH_MM, PRINT_AREA_MM,
+                            PAPER_WIDTH_PX, MAX_WIDTH_BYTES)
+
 
 def paper_width_mm(env=None):
     """PAPER_WIDTH_MM from the environment: 48 (default), 58 or 80."""
@@ -55,12 +90,18 @@ def paper_width_mm(env=None):
 
 
 def apply_paper_width(mm):
-    """Make one paper profile active (startup and panel changes use this)."""
+    """Make one paper profile active (startup and panel changes use this).
+
+    The switch is atomic for readers of current_paper_profile(); a job that
+    already snapshotted its profile keeps rendering on the old paper.
+    """
     global PAPER_WIDTH_MM, PRINT_AREA_MM, PAPER_WIDTH_PX, MAX_WIDTH_BYTES
-    if mm not in PAPER_PROFILES:
-        raise ValueError(f"unsupported paper width {mm!r}")
-    PAPER_WIDTH_MM = mm
-    PRINT_AREA_MM, PAPER_WIDTH_PX, MAX_WIDTH_BYTES = PAPER_PROFILES[mm]
+    profile = paper_profile(mm)
+    with _PROFILE_LOCK:
+        PAPER_WIDTH_MM = profile.width_mm
+        PRINT_AREA_MM = profile.print_area_mm
+        PAPER_WIDTH_PX = profile.width_px
+        MAX_WIDTH_BYTES = profile.max_width_bytes
 
 
 PAPER_WIDTH_MM = paper_width_mm()
@@ -88,15 +129,8 @@ class EscposSettings:
         env = env if env is not None else os.environ
 
         def int_env(name, default):
-            raw = env.get(name)
-            if raw is None or not raw.strip():
-                return default
-            try:
-                return int(raw)
-            except ValueError:
-                print(f"Ignoring invalid {name}={raw!r}; using {default}",
-                      file=sys.stderr)
-                return default
+            return settings_store.env_int(name, default, env=env,
+                                          stream=sys.stderr)
 
         return cls(int_env("CASH_DRAWER1", 0), int_env("CASH_DRAWER2", 0),
                    int_env("BLANK_SPACE", 1), int_env("FEED_DIST", 2),
@@ -177,18 +211,24 @@ def read_pbm_page(stream):
     return width, height, rows
 
 
-def rasterize_rows(rows, settings):
+def rasterize_rows(rows, settings, profile=None):
     """Band a raster page into ESC/POS, ported from rastertozj.c main loop.
+
+    profile is the paper profile the caller snapshotted for this job. When
+    it is omitted the active profile is read once at entry; callers that
+    rasterise several pages must pass the same value to every page.
 
     Fully blank bands are skipped (ESC J 24 per band; printed out only when
     blank_space == 0); printed bands flush with ESC J 0. Page-End feeds
     feed_dist x ESC J 0x18, then the extra feed length, then per-page cutting
     when cutting == 1.
     """
+    if profile is None:
+        profile = current_paper_profile()
     out = bytearray()
     total = len(rows)
     row_bytes = len(rows[0]) if rows else 0
-    width_bytes = min(row_bytes, MAX_WIDTH_BYTES)
+    width_bytes = min(row_bytes, profile.max_width_bytes)
 
     y = 0
     zeroy = 0
@@ -250,8 +290,14 @@ def job_finish(settings):
     return bytes(out)
 
 
-def render_all(input_bytes, settings):
-    """Complete ESC/POS job for one or more concatenated PBM pages."""
+def render_all(input_bytes, settings, profile=None):
+    """Complete ESC/POS job for one or more concatenated PBM pages.
+
+    The paper profile is snapshotted once here and used for every page, so a
+    panel width change between pages cannot mix widths inside one job.
+    """
+    if profile is None:
+        profile = current_paper_profile()
     stream = io.BytesIO(input_bytes)
     out = bytearray()
     out += job_setup(settings)
@@ -266,7 +312,7 @@ def render_all(input_bytes, settings):
                 break
             raise
         pages += 1
-        out += rasterize_rows(rows, settings)
+        out += rasterize_rows(rows, settings, profile)
     out += job_finish(settings)
     return bytes(out), pages
 

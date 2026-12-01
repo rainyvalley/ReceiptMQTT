@@ -237,6 +237,57 @@ class TestRenderAll:
         assert out.count(setup) == 1          # setup, not per page
         assert pages == 2
 
+    def test_width_change_between_pages_does_not_mix_widths(self, monkeypatch):
+        """The profile is snapshotted once; a mid-job save applies later."""
+        real_read = escpos.read_pbm_page
+        pages_read = []
+
+        def switching(stream):
+            page = real_read(stream)
+            pages_read.append(page)
+            if len(pages_read) == 1:
+                # The settings watcher flips the global profile between pages.
+                escpos.apply_paper_width(80)
+            return page
+
+        monkeypatch.setattr(escpos, "read_pbm_page", switching)
+        try:
+            escpos.apply_paper_width(48)
+            blob = pbm_page(576, 2) + pbm_page(576, 2)
+            out, pages = render_all(blob, EscposSettings(cutting=0))
+            assert pages == 2
+            starts = [i for i in range(len(out))
+                      if out[i:i + 4] == RASTER_START]
+            assert len(starts) == 2
+            # 576 px rows are 72 bytes; both bands stay clamped to the 48
+            # bytes of the 48 mm profile this job started on.
+            for start in starts:
+                assert out[start:start + 8] == escpos.raster_header(48, 2)
+        finally:
+            escpos.apply_paper_width(48)
+
+    def test_explicit_profile_is_used_instead_of_the_global(self):
+        rows = [b"\xff" * 72] * 2
+        wide = rasterize_rows(rows, EscposSettings(cutting=0),
+                               profile=escpos.paper_profile(80))
+        narrow = rasterize_rows(rows, EscposSettings(cutting=0),
+                                profile=escpos.paper_profile(48))
+        assert wide[wide.index(RASTER_START):][:8] == escpos.raster_header(72, 2)
+        assert (narrow[narrow.index(RASTER_START):][:8]
+                == escpos.raster_header(48, 2))
+
+
+class TestPaperProfileSnapshot:
+    def test_snapshot_does_not_change_when_the_global_switches(self):
+        try:
+            escpos.apply_paper_width(48)
+            snap = escpos.current_paper_profile()
+            escpos.apply_paper_width(80)
+            assert (snap.width_mm, snap.width_px, snap.max_width_bytes) == (48, 384, 48)
+            assert escpos.current_paper_profile().width_px == 576
+        finally:
+            escpos.apply_paper_width(48)
+
 class TestPaperWidth:
     def test_default_is_48(self):
         assert escpos.paper_width_mm({}) == 48

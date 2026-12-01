@@ -2,6 +2,7 @@
 
 import json
 import threading
+import types
 
 import pytest
 
@@ -130,3 +131,52 @@ def test_on_connect_publishes_initial_counters(fake_client):
     sent = {p[0]: p[1] for p in c.published}
     assert sent[h.dropped_total_topic] == "0"
     assert sent[h.failed_total_topic] == "0"
+
+
+def test_counter_updates_are_coalesced(fake_client, monkeypatch):
+    # A flood of drops must not mean two retained publishes per drop: one
+    # update per second goes out, the rest are held and flushed by the poller.
+    now = [1000.0]
+    monkeypatch.setattr(h.time, "monotonic", lambda: now[0])
+    h._COUNTER_STATE.update(client=None, published_at=0.0, dropped=0,
+                            failed=0, dirty=False)
+    h.publish_counters(1, 0)
+    assert {p[0] for p in fake_client.published} >= {
+        h.dropped_total_topic, h.failed_total_topic}
+    fake_client.published.clear()
+
+    now[0] += 0.2
+    h.publish_counters(2, 0)
+    assert fake_client.published == []
+
+    now[0] += 0.2
+    h.publish_counters(3, 1)          # latest values are remembered
+    assert fake_client.published == []
+
+    h.flush_counters()
+    sent = {p[0]: p[1] for p in fake_client.published}
+    assert sent[h.dropped_total_topic] == "3"
+    assert sent[h.failed_total_topic] == "1"
+    assert fake_client.published[-1][3] is True          # retained
+
+    # nothing is dirty any more, so a second flush publishes nothing
+    fake_client.published.clear()
+    h.flush_counters()
+    assert fake_client.published == []
+
+
+def test_queue_full_publish_is_logged_not_raised(monkeypatch, capsys):
+    class Info:
+        rc = 15
+
+    class Full:
+        def publish(self, *a, **k):
+            return Info()
+
+    monkeypatch.setattr(h, "_CLIENT", Full())
+    monkeypatch.setattr(h, "mqtt",
+                        types.SimpleNamespace(MQTT_ERR_QUEUE_SIZE=15))
+    h._safe_publish("some/topic", "payload")   # must not raise
+    out = capsys.readouterr().out
+    assert "outbound queue full" in out
+    assert str(h.MAX_QUEUED_MESSAGES) in out

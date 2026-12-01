@@ -16,10 +16,9 @@ services:
       # a setting is missing or empty. See README "Settings".
       - PRINTER_DEVICE=${PRINTER_DEVICE:-${PAPER_DEVICE:-/dev/usb/lp1}}
       - PRINTER_NAME=${PRINTER_NAME:-ReceiptPrinter}
-      - PRINTER_URI=${PRINTER_URI:-}
       # Print a short "online" receipt after the first successful broker
       # connect. BOOT_RECEIPT=0 turns the paper receipt off (the log line
-      # stays); useful on a printer with no paper sensor or a shared queue.
+      # stays); useful on a printer with no paper sensor.
       - BOOT_RECEIPT=${BOOT_RECEIPT:-1}
       # Feed and cut after each receipt: Compose sets no extra feed and no
       # cut. The program's own defaults, used by plain `docker run`, are
@@ -77,8 +76,11 @@ services:
       - LOGIN_MAX_FAILURES=${LOGIN_MAX_FAILURES:-5}
       - LOGIN_LOCKOUT_SECONDS=${LOGIN_LOCKOUT_SECONDS:-60}
       - TEST_PRINT_COOLDOWN=${TEST_PRINT_COOLDOWN:-10}
-    # Hardening. The entrypoint starts CUPS as root, then runs the app as an
-    # unprivileged user, so it needs these few capabilities and nothing else.
+    # Hardening. The entrypoint starts as root only to fix the data volume's
+    # ownership and drop privileges with setpriv, so it needs these and
+    # nothing else: CHOWN for /app/data, SETUID/SETGID for setpriv,
+    # DAC_OVERRIDE/FOWNER for the documented "run as root" fallback when the
+    # printer device is not writable by the app user.
     cap_drop:
       - ALL
     cap_add:
@@ -87,8 +89,6 @@ services:
       - FOWNER
       - SETUID
       - SETGID
-      - KILL
-      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
@@ -106,6 +106,13 @@ services:
     # An unreachable broker at boot is retried with backoff and mid-run
     # outages reconnect on their own; restart covers any other crash.
     restart: unless-stopped
+    # Keep container logs on a fixed budget so a long-running printer does
+    # not fill the host disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   printmqttify_data:

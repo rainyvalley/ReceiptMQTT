@@ -24,16 +24,17 @@ cat /sys/class/usbmisc/lp1/device/../serial
 
 The working printer is the one whose serial is *not* `588U0324375`.
 
-## Why the file backend instead of usb://
+## Why the kernel device instead of usb://
 
-CUPS' libusb USB backend enumerates the device and then loops on
+Historically the print queue reached the printer through CUPS. CUPS'
+libusb USB backend enumerates the device and then loops on
 `+connecting-to-device` / `-connecting-to-device` forever — it can see the
 printer but cannot claim the interface from inside the container. Jobs sit at
 "Waiting for printer to become available" and eventually trip `MaxJobTime`.
 
-Writing to the kernel character device works, so the queue uses
-`file:/dev/usb/lp1`. That requires `FileDevice Yes`, which lives in
-`cups-files.conf` (not `cupsd.conf`) — hence `configs/cups-files.conf`.
+Writing to the kernel character device works, so the handler writes there
+directly (`/dev/usb/lp1` by default). The image contains no CUPS and no
+printer driver; there is no queue configuration to match this path.
 
 `usblp` must stay loaded. Do not blacklist it.
 
@@ -52,14 +53,14 @@ and is not needed: the kernel's `usblp` node is what the handler writes.
 A pinned `devices:` entry like `/dev/bus/usb/001/004` is what caused a
 ten-day silent outage when the device renumbered to `001/006`.
 
-## From PPD filter to raw queue (2026-10)
+## From PPD filter to direct device writes (2026-10)
 
 CUPS deprecated and then removed PPD-based drivers (CUPS 3.x has no
 `lpadmin -P`, no `*cupsFilter`). The klirichek/zj-58 driver this fork
 shipped is exactly that kind of filter: a C binary (`rastertozj`) that read
 CUPS raster and PPD options, plus PPDs generated in 2016.
 
-The pipeline is now driverless on the CUPS side:
+The pipeline now runs entirely in the app, with no spooler in between:
 
     reportlab PDF -> ghostscript pbmraw (1bpp, 203dpi, 384px wide)
                   -> app/escpos.py (port of rastertozj's emission logic)
@@ -68,7 +69,7 @@ The pipeline is now driverless on the CUPS side:
 What was ported, byte-for-byte, from rastertozj.c:
 
 - `GS v 0 0` raster bands, max 24 rows each, width capped at 384 px
-  (48 bytes).
+  (48 bytes) on 48/58 mm paper and 576 px (72 bytes) on 80 mm paper.
 - Blank bands are skipped with `ESC J 24` — printed out only when
   `BLANK_SPACE=0`, the old `BlankSpace=0Print` choice.
 - Page end: `ESC J 0x18` repeated `FEED_DIST` times (PPD default was
@@ -85,8 +86,8 @@ The old PPD options are environment variables on the container:
 `FEED_DIST`, `BLANK_SPACE`, `CUTTING`, `CASH_DRAWER1`, `CASH_DRAWER2`
 (numeric choice indexes, same meaning as before; code defaults 2/1/1/0/0).
 The tracked compose sets `FEED_DIST=0` and `CUTTING=0`, mirroring this
-host's production queue options (`FeedDist=0feed3mm`, `Cutting=0NoCutting`)
-so beta receipts match production receipts.
+host's former CUPS queue options (`FeedDist=0feed3mm`, `Cutting=0NoCutting`)
+so receipts match the old production prints.
 
 ### Why lp/the raw queue is NOT in the data path (2026-10, learned the
 ### hard way by byte-testing both stacks)
@@ -104,10 +105,11 @@ original raw-queue work was reverted.
 
 So the handler writes the ESC/POS bytestring straight to
 `PRINTER_DEVICE` (default derived from `PAPER_DEVICE`) with `O_SYNC`:
-bytes either reach the printer or the log says exactly why not. CUPS stays
-for monitoring only (`lpstat -p` availability); its queue is never in the
-data path. `FileDevice Yes` stays in cups-files.conf so the monitoring
-queue's `file:` URI is legal.
+bytes either reach the printer or the log says exactly why not. Because no
+part of the data path needed a spooler, the image no longer ships CUPS at
+all: availability opens `PRINTER_DEVICE` for writing and closes it again
+(EBUSY counts as online, since a job or the paper poll holds the node).
+There is no queue and therefore nothing that could disagree with the device.
 
 Regression gate: `scripts/smoke_test.sh` regenerates the ESC/POS stream
 with real ghostscript in CI; to re-gate against real hardware, capture a
