@@ -80,7 +80,9 @@ services:
     # ownership and drop privileges with setpriv, so it needs these and
     # nothing else: CHOWN for /app/data, SETUID/SETGID for setpriv,
     # DAC_OVERRIDE/FOWNER for the documented "run as root" fallback when the
-    # printer device is not writable by the app user.
+    # printer device is not writable by the app user, and KILL so root PID 1
+    # can SIGTERM the uid-10001 children started with setpriv (docker stop's
+    # trap and the crash supervisor both signal them).
     cap_drop:
       - ALL
     cap_add:
@@ -89,6 +91,7 @@ services:
       - FOWNER
       - SETUID
       - SETGID
+      - KILL
     security_opt:
       - no-new-privileges:true
     pids_limit: 256

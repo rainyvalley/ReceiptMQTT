@@ -19,7 +19,7 @@ It is built to work with any USB printer that Linux exposes as a `/dev/usb/lpN` 
 What it does not do yet:
 
 - **Proof that 80 mm works.** 80 mm paper is supported by one setting, but only 48 mm and 58 mm have been tested on real printers.
-- **Long receipts.** About **10 lines** of message text fit on one receipt. Text below that is cut off and a warning is logged. See [Long receipts](#long-receipts).
+- **Long receipts.** About **10 lines** of message text fit on one receipt. A longer message is dropped from the bottom, line by line, and a warning is logged; the title and first lines always print. See [Long receipts](#long-receipts).
 - **Printers that only receive.** The paper sensors need a printer that can answer back. If yours cannot, printing still works and the sensors stay empty.
 
 ---
@@ -135,7 +135,7 @@ Most installs only set `MQTT_TOPIC_PREFIX`. The single-topic variables are there
 |---|---|---|
 | `PRINTER_DEVICE` | `/dev/usb/lp1` | The printer's device file. `PAPER_DEVICE` is accepted as an alias when `PRINTER_DEVICE` is not set. A value saved from the panel must be an existing character device; a regular file is accepted only under `/tmp`, which is how the smoke test runs without hardware. A value set here or in `.env` is used as given. |
 | `PRINTER_NAME` | `ReceiptPrinter` | Name the panel puts in its test message. It is also the default Home Assistant device name (`HA_DEVICE_NAME` overrides that). It does not name a queue: the image has no print server. |
-| `BOOT_RECEIPT` | `1` | Print a short "online" receipt after the first successful broker connect, so a boot is confirmed on paper. `0` turns the paper receipt off; the log still says the server is online. |
+| `BOOT_RECEIPT` | `1` | Print a short "online" receipt after the first broker connection whose command subscription was granted, so a boot is confirmed on paper. `0` turns the paper receipt off; the log still says the server is online. |
 | `FEED_DIST` | `0` with Compose, `2` with plain `docker run` | How many extra paper feeds after each receipt. Each is about 3 mm. |
 | `CUTTING` | `0` with Compose, `1` with plain `docker run` | `0` no cut. `1` cut after each page. `2` cut at the end of the job. |
 | `BLANK_SPACE` | `1` | `1` does not feed blank space at the end of a receipt. `0` feeds it. |
@@ -155,6 +155,12 @@ Most installs only set `MQTT_TOPIC_PREFIX`. The single-topic variables are there
 
 A number that is not a whole number, or is too small, is ignored and the default is used. A line in the log says so.
 
+The handler's 1 MiB message check is a backstop, not a memory bound: paho
+buffers the whole MQTT packet before the handler can inspect its payload. On
+Mosquitto, also set [`message_size_limit 1048576`](./docs/mqtt-broker-acls.md#bound-the-message-size)
+in the broker configuration so an oversized publish is dropped before it is
+delivered.
+
 **Web panel**
 
 | Variable | Default | Meaning |
@@ -163,7 +169,7 @@ A number that is not a whole number, or is too small, is ignored and the default
 | `WEB_PUBLISH_BIND` | `0.0.0.0` | Compose only. Host address the panel port is published on. `127.0.0.1` means this machine only. |
 | `WEB_TLS_CERT` / `WEB_TLS_KEY` | off | Paths inside the container to a certificate and its key. Set both to serve the panel over HTTPS. See [Turn on HTTPS](#turn-on-https). |
 | `WEB_BIND` | `0.0.0.0` | Address the panel listens on inside the container. Leave it alone with Docker's normal networking. |
-| `LOGIN_MAX_FAILURES` | `5` | Wrong passwords in a row before an address is locked out. `0` turns the lockout off. |
+| `LOGIN_MAX_FAILURES` | `5` | Wrong passwords in a row for one login name from one address before that pair is locked out. A correct password is always accepted. `0` turns the lockout off. |
 | `LOGIN_LOCKOUT_SECONDS` | `60` | How long the lockout lasts. |
 | `TEST_PRINT_COOLDOWN` | `10` | Seconds you must wait between tests. `0` turns it off. **Send Test Print** and **Send Test Message** share this cooldown. |
 
@@ -190,7 +196,7 @@ The panel can change these values, so a plain `docker run` install can set them 
 - MQTT broker, username and password
 - the MQTT topic prefix, which builds all seven topics
 
-Paper width and the device take effect on the next print. A broker, login or topic change reconnects within a couple of seconds; the log says `Settings changed: ...`. Home Assistant discovery is republished on that reconnect. If your broker ACL names the discovery prefix, remember that changing the topic prefix changes it too, unless `HA_NODE_ID` is set.
+Paper width and the device take effect on the next print. A device chosen in the panel is also read by the entrypoint at the next container start, which grants its group (or uses the root fallback); until then, if the app user cannot write it, prints fail with a permission error and a restart fixes that. A broker, login or topic change reconnects within a couple of seconds; the log says `Settings changed: ...`. Home Assistant discovery is republished on that reconnect. If your broker ACL names the discovery prefix, remember that changing the topic prefix changes it too, unless `HA_NODE_ID` is set.
 
 Values are stored in `/app/data/settings.json` inside the container (`SETTINGS_FILE` overrides that path, which is mainly useful for tests). `docker-compose.yml` mounts a named volume there, so they survive `docker compose up -d` and `docker compose down`; `docker compose down -v` removes them. Without Compose, mount a directory at `/app/data` yourself.
 
@@ -231,9 +237,9 @@ A change saved while a receipt is printing applies to the next receipt. The job 
 
 ### Long receipts
 
-By default a receipt is at most 480 dot lines, about 60 mm. That is the title, the divider and about 10 lines of message text. Anything lower is cut, and the log says:
+By default a receipt is at most 480 dot lines, about 60 mm. That is the title, the divider and about 10 lines of message text. If the message is longer, the lines that do not fit are dropped from the bottom (the title and first lines are always kept, so the receipt never loses its top), and the log says:
 
-`Receipt raster needs N lines; capped to RASTER_HEIGHT_PX=480, lower text is cut`
+`Receipt is too long for RASTER_HEIGHT_PX=480; dropping the last N message line(s) from the bottom`
 
 To print longer receipts, raise `RASTER_HEIGHT_PX` in `.env` (for example `1600` for about 200 mm), then run `docker compose up -d` again. Nothing is published to MQTT when a receipt is cut. Only the log shows it.
 
@@ -301,8 +307,11 @@ acl_file /etc/mosquitto/acl
 ```conf
 # One login per printer. Each one may use its own topic tree and write only
 # its own Home Assistant discovery configs. The discovery prefix is
-# "receiptmqtt_" plus the command topic with "/" replaced by "_":
-# printer_one/commands -> receiptmqtt_printer_one_commands.
+# "receiptmqtt_" plus the command topic lowercased, with every run of
+# characters other than a-z/0-9 replaced by "_" (leading/trailing "_"
+# dropped): printer_one/commands -> receiptmqtt_printer_one_commands, and
+# Kitchen-Printer/commands -> receiptmqtt_kitchen_printer_commands. The
+# startup log and the panel's settings page print the exact ACL line.
 user printer_one
 topic readwrite printer_one/#
 topic write homeassistant/+/receiptmqtt_printer_one_commands/+/config
@@ -360,9 +369,9 @@ Read this before you leave the panel or the broker open on your network.
 | **Who may print** | Anyone who can publish to the command topic prints. The container does not check who sent a message. | In your broker, allow only Home Assistant to publish to `printer/commands`, and only this container to publish to the other `printer/` topics. This is set up in the broker, not here. |
 | **Broker login and print jobs** | Plain MQTT on port 1883. The password and every message can be read on the network. | Use a TLS listener: `MQTT_PORT=8883`, `MQTT_TLS=1`, and `MQTT_TLS_CA` for a private CA. The container logs a warning at start when there is no login, or when TLS is off and the broker is not on this machine. |
 | **Web panel** | Plain HTTP, published on every interface. The password can be read on the network. | [Turn on HTTPS](#turn-on-https), or set `WEB_PUBLISH_BIND=127.0.0.1` and reach the panel through an SSH tunnel. A note is logged at start whenever the panel is plain HTTP and `WEB_BIND` is not loopback. The container cannot see `WEB_PUBLISH_BIND`, so the note also appears when the port is published on `127.0.0.1` only. |
-| **Panel password guessing** | 5 wrong passwords from one address lock that address out for 60 seconds. | Use a long, unique `ADMIN_PASS`. Behind a reverse proxy all users share the proxy's address. |
+| **Panel password guessing** | 5 wrong passwords for one login name from one address lock that pair out for 60 seconds; a correct password is always accepted. | Use a long, unique `ADMIN_PASS`. Behind a reverse proxy all users share the proxy's address, but each login name is counted separately. |
 | **Test print** | One test per 10 seconds: **Send Test Print** and **Send Test Message** share the cooldown. The button sends a header that other websites cannot add. | If you call `/test-print` or `/test-message` with curl, add `-H "X-Requested-With: PrintMQTTify"`. |
-| **Flooding** | At most 16 jobs wait and 30 are accepted per minute, counted for all senders together (MQTT does not tell the container who sent a message). Each message is cut to 65,536 characters and to the lines that fit on one receipt before any drawing starts. Every drop is logged and published to `printer/last_error`. | Lower `PRINT_QUEUE_SIZE` or `MAX_JOBS_PER_MINUTE` if you want it stricter. |
+| **Flooding** | At most 16 jobs wait and 30 are accepted per minute, counted for all senders together (MQTT does not tell the container who sent a message). Each message is cut to 65,536 characters and to the lines that fit on one receipt before any drawing starts, and one over 1 MiB is rejected. Every drop is logged and published to `printer/last_error`. | Lower `PRINT_QUEUE_SIZE` or `MAX_JOBS_PER_MINUTE` if you want it stricter, and set the broker's `message_size_limit` (see [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md#bound-the-message-size)) so a huge packet is refused before the container buffers it. |
 | **Container rights** | The app runs as an unprivileged user with almost all Linux capabilities dropped. | If the device file is not group-writable on the host, the app runs as root instead and logs a warning. Make the device mode `660` and group `lp` on the host to avoid that. |
 
 No print server runs in the container. Receipts are rendered to ESC/POS by
@@ -410,7 +419,7 @@ Run `docker logs printmqttify_container`.
 | `Wrote N ESC/POS bytes to /dev/usb/lpN.` | The job reached the printer. | Nothing. If paper did not move, check the cable and that the printer is on. |
 | `Error printing job: ...` | The job failed, often because the device path is wrong. | Check `PRINTER_DEVICE` and the `devices:` line match. See [`docs/troubleshooting.md`](./docs/troubleshooting.md). |
 | `Device busy (attempt 1/8); retrying shortly` | Something else was using the printer for a moment. | Nothing. It retries for about 2 seconds. |
-| `Receipt raster needs N lines; capped...` | The receipt is too long. | See [Long receipts](#long-receipts). |
+| `Receipt is too long for RASTER_HEIGHT_PX...` | The receipt is too long; its bottom lines were dropped. | See [Long receipts](#long-receipts). |
 | `WARNING: print queue full ...` | Jobs arrive faster than they print. | Send fewer, or raise `PRINT_QUEUE_SIZE`. |
 | `WARNING: more than 30 jobs in a minute ...` | Too many messages in one minute. | Find what is sending them, or raise `MAX_JOBS_PER_MINUTE`. |
 | `Error decoding JSON` or `Missing 'printer_name'` | The message was refused. | Fix the payload. Compare it with the example in [Printing a message](#printing-a-message). |
@@ -425,8 +434,8 @@ The paper sensors and the availability topic:
 
 | Topic value | It means |
 |---|---|
-| `printer/availability` is `online` | The container is running and its printer device opens (or is busy with a job). |
-| `printer/availability` is `offline` | The container stopped, or the device file is missing or not accessible (for example, the printer was unplugged). It does not detect a printer that is plugged in but switched off or jammed. |
+| `printer/availability` is `online` | The container is running, its printer device opens (or is busy with a job), and the broker granted the command subscription, so jobs can arrive. |
+| `printer/availability` is `offline` | The container stopped, the device file is missing or not accessible (for example, the printer was unplugged), or the broker refused the command subscription. The last case is retried every 30 seconds and clears when the ACL is fixed and the broker grants it. `offline` does not detect a printer that is plugged in but switched off or jammed. |
 | `printer/paper` is `ON` / `OFF` | Paper present / out of paper. |
 | `printer/paper_low` is `ON` / `OFF` | The near-end sensor has tripped / has not. Some printers have no such sensor and always say `OFF`. |
 

@@ -30,12 +30,17 @@ Cannot reach the panel:
   a `c` (character) device. See docs/hardware-notes.md, which also explains
   how the two USB printers can swap `/dev/usb/lp0` and `/dev/usb/lp1` across
   reboots.
-- The panel's `/status` returns `{"online": ..., "device": ...}` from opening
-  `PRINTER_DEVICE`; the same probe drives `printer/availability`. `offline`
-  with `No such file or directory` means the node is gone (unplugged or the
-  wrong `/dev/usb/lpN`); `Permission denied` means the app user cannot open
-  it — fix the device's group/mode on the host, or the entrypoint will run the
-  app as root and log a warning.
+- The panel's `/status` returns `{"online": ..., "device": ...}` and, once the
+  handler has written live state (within the last 180 seconds), also
+  `"mqtt_online"`. `online` is true only when opening `PRINTER_DEVICE` works
+  *and* the broker granted the command subscription; `mqtt_online` reports the
+  subscription alone. `offline` with `No such file or directory` means the
+  node is gone (unplugged or the wrong `/dev/usb/lpN`); `Permission denied`
+  means the app user cannot open it — fix the device's group/mode on the host,
+  or the entrypoint will run the app as root and log a warning. `mqtt_online`
+  false with `online` true means the broker refused the subscription; the log
+  names the topic and the app retries every 30 seconds. See
+  [`docs/mqtt-broker-acls.md`](./mqtt-broker-acls.md).
 - Printing writes directly to the device; jobs do not flow through `lp`.
   There is no queue to inspect or clear.
 - ESC/POS is emitted by the app itself (`app/escpos.py`); there is no print

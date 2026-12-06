@@ -4,7 +4,9 @@ Offline throughout: the send path is exercised via monkeypatched writes and
 ghostscript is replaced by a fake subprocess returning canned PBM raster.
 """
 
+import ast
 import errno
+import inspect
 import json
 import os
 import subprocess
@@ -16,6 +18,7 @@ import pytest
 
 import escpos
 import printer_mqtt_handler as h
+import settings_store
 
 
 class FakeMsg:
@@ -27,14 +30,37 @@ class FakeMsg:
 
 
 class FakeClient:
-    def __init__(self):
+    def __init__(self, mid=7, subscribe_result=None):
         self.subscriptions = []
+        self.mid = mid
+        self.subscribe_result = ((0, mid) if subscribe_result is None
+                                 else subscribe_result)
 
     def subscribe(self, *args, **kwargs):
         self.subscriptions.append((args, kwargs))
+        return self.subscribe_result
 
     def publish(self, *args, **kwargs):
         pass
+
+
+def grant_subscription(client, qos=(1,)):
+    """Deliver the SUBACK paho sends for the SUBSCRIBE on_connect issued."""
+    h.on_subscribe(client, None, client.mid, qos)
+
+
+@pytest.fixture(autouse=True)
+def clean_mqtt_connection_state(monkeypatch):
+    """Connection callbacks share process globals; isolate them per test."""
+    monkeypatch.setattr(h, "AVAILABILITY_THREAD", None)
+    monkeypatch.setattr(h, "SUBSCRIPTION_REFUSED", False)
+    monkeypatch.setattr(h, "_PENDING_SUBSCRIBE_MID", None)
+    monkeypatch.setattr(h, "SUBSCRIPTION_RETRY_THREAD", None)
+    # A denial must not leave a 30s retry thread running between tests; the
+    # retry path is exercised directly in TestSubscriptionRetry.
+    monkeypatch.setattr(h, "_start_subscription_retry", lambda client: None)
+    # Tests that assert the boot receipt opt back in to it.
+    monkeypatch.setattr(h, "ANNOUNCED", True)
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +190,44 @@ class TestOnMessage:
         h.on_message(None, None, FakeMsg(raw))   # must not raise
         h.flush_jobs()
 
+    def test_intake_flood_logs_one_line_per_window(self, capsys, monkeypatch):
+        # An unauthenticated flood must not write one log line per message:
+        # malformed, oversized and rate-limited messages all share the
+        # throttled intake logger.
+        now = [1000.0]
+        monkeypatch.setattr(h.time, "monotonic", lambda: now[0])
+        for _ in range(20):
+            h.on_message(None, None, FakeMsg(b"{not json"))
+        now[0] += h.INTAKE_LOG_INTERVAL + 0.1
+        h.on_message(None, None, FakeMsg(b"{not json"))
+        out = capsys.readouterr().out
+        assert out.count("Error decoding JSON") == 2
+        assert "(19 more suppressed)" in out
+
+    def test_received_logged_only_after_the_job_is_accepted(
+            self, capsys, monkeypatch):
+        raw = json.dumps({"printer_name": "P", "message": "m"}).encode()
+
+        class Refusing:
+            def submit(self, job, label=""):
+                return False
+
+            def reject(self, label, detail):
+                pass
+
+        monkeypatch.setattr(h, "get_worker", lambda: Refusing())
+        h.on_message(None, None, FakeMsg(raw))
+        assert "Received message" not in capsys.readouterr().out
+
+        class Accepting(Refusing):
+            def submit(self, job, label=""):
+                return True
+
+        monkeypatch.setattr(h, "get_worker", lambda: Accepting())
+        h.on_message(None, None, FakeMsg(raw))
+        assert "Received message on topic printer/commands" in (
+            capsys.readouterr().out)
+
 
 # ----------------------------------------------------------- send_raw_to_printer
 
@@ -240,10 +304,32 @@ class TestSendRawToPrinter:
                             lambda fd, data: chunks.append(data) or 2)
         monkeypatch.setattr(h.os, "open", lambda *a, **k: 99)
         monkeypatch.setattr(h.os, "close", lambda fd: None)
+        # The device is opened O_NONBLOCK and waited on with select(); a
+        # fake fd that is always writable keeps the drain loop going.
+        monkeypatch.setattr(h.select, "select",
+                            lambda r, w, x, timeout: ([], list(w), []))
         n = h._write_device("/tmp/dev", b"abcdef")
         assert n == 6
         # each write is handed the not-yet-written remainder
         assert chunks == [b"abcdef", b"cdef", b"ef"]
+
+    def test_stalled_device_times_out_instead_of_wedging_the_worker(
+            self, monkeypatch):
+        # A device that accepts the open but never becomes writable used to
+        # block the single print worker forever. The write now has a
+        # deadline and raises ETIMEDOUT instead.
+        seen = {}
+        monkeypatch.setattr(h.os, "open",
+                            lambda path, flags, *a, **k:
+                            seen.update(flags=flags) or 99)
+        monkeypatch.setattr(h.os, "close", lambda fd: None)
+        monkeypatch.setattr(h.select, "select", lambda *a, **k: ([], [], []))
+        clock = iter([0.0, 0.0, h.DEVICE_WRITE_TIMEOUT + 1])
+        monkeypatch.setattr(h.time, "monotonic", lambda: next(clock))
+        with pytest.raises(OSError) as exc:
+            h._write_device("/tmp/dev", b"abc")
+        assert exc.value.errno == errno.ETIMEDOUT
+        assert seen["flags"] & os.O_NONBLOCK
 
 
 # ------------------------------------------------------------- pdf_to_escpos
@@ -317,6 +403,10 @@ class TestOnConnect:
         client = FakeClient()
         h.on_connect(client, None, None, 0)
         assert client.subscriptions == [(("printer/commands",), {"qos": 1})]
+        # CONNACK alone must not report the handler as live: the broker has
+        # not yet confirmed the command subscription.
+        assert spawned == []
+        grant_subscription(client)
         assert spawned == [client]
 
     def test_reconnect_does_not_spawn_second_thread(self, monkeypatch):
@@ -327,12 +417,154 @@ class TestOnConnect:
             lambda client: pytest.fail("thread spawned twice"))
         client = FakeClient()
         h.on_connect(client, None, None, 0)
-        assert len(client.subscriptions) == 1   # resubscribed, but no thread
+        grant_subscription(client)
+        h.on_connect(client, None, None, 0)
+        grant_subscription(client)
+        assert len(client.subscriptions) == 2   # resubscribed, but no thread
 
     def test_failure_does_not_subscribe(self):
         client = FakeClient()
         h.on_connect(client, None, None, 4)
         assert client.subscriptions == []
+
+
+class TestSubscriptionResult:
+    """A denied command topic must never look like a working printer."""
+
+    def test_refused_suback_stays_offline(self, monkeypatch, capsys):
+        published = []
+        client = FakeClient()
+        client.publish = lambda *a, **k: published.append((a, k))
+        monkeypatch.setattr(
+            h, "publish_availability",
+            lambda c: pytest.fail("poller started while the subscription is denied"))
+        h.on_connect(client, None, None, 0)
+        h.on_subscribe(client, None, client.mid, (0x80,))
+        assert h.SUBSCRIPTION_REFUSED is True
+        assert (("printer/availability", "offline"),
+                {"qos": 1, "retain": True}) in published
+        assert "refused the subscription" in capsys.readouterr().out
+
+    def test_refused_suback_publishes_no_discovery(self, monkeypatch):
+        published = []
+        client = FakeClient()
+        client.publish = lambda *a, **k: published.append(a)
+        h.on_connect(client, None, None, 0)
+        h.on_subscribe(client, None, client.mid, (0x80,))
+        assert not any(a[0].startswith(h.HA_DISCOVERY_PREFIX + "/")
+                       for a in published)
+
+    def test_empty_suback_is_treated_as_refused(self):
+        client = FakeClient()
+        h.on_connect(client, None, None, 0)
+        h.on_subscribe(client, None, client.mid, ())
+        assert h.SUBSCRIPTION_REFUSED is True
+
+    def test_stale_suback_is_ignored(self):
+        client = FakeClient(mid=7)
+        h.on_connect(client, None, None, 0)
+        h.on_subscribe(client, None, 8, (1,))
+        assert h._PENDING_SUBSCRIBE_MID == 7
+        assert h.SUBSCRIPTION_REFUSED is False
+
+    def test_subscribe_client_error_reports_offline(self, capsys):
+        client = FakeClient(subscribe_result=(4, None))
+        h.on_connect(client, None, None, 0)
+        assert h.SUBSCRIPTION_REFUSED is True
+        assert h._PENDING_SUBSCRIBE_MID is None
+        assert "refused the subscription" in capsys.readouterr().out
+
+    def test_subscribe_exception_reports_offline(self, capsys):
+        client = FakeClient()
+
+        def broken(*args, **kwargs):
+            raise OSError("no route")
+
+        client.subscribe = broken
+        h.on_connect(client, None, None, 0)
+        assert h.SUBSCRIPTION_REFUSED is True
+        assert "no route" in capsys.readouterr().out
+
+
+class TestSubscriptionRetry:
+    """A refused subscription is retried on the live connection.
+
+    A SUBACK 0x80 does not make paho reconnect, so without this the printer
+    stayed offline after the broker ACL was fixed until a restart.
+    """
+
+    def test_retry_resubscribes_and_grant_clears_the_flag(self, monkeypatch):
+        monkeypatch.setattr(h, "SUBSCRIPTION_REFUSED", True)
+        monkeypatch.setattr(
+            h, "publish_availability",
+            lambda client: types.SimpleNamespace(is_alive=lambda: False))
+        client = FakeClient(mid=9)
+        assert h._subscription_retry(client) is True
+        assert client.subscriptions == [(("printer/commands",), {"qos": 1})]
+        grant_subscription(client)
+        assert h.SUBSCRIPTION_REFUSED is False
+
+    def test_refused_subscription_starts_the_retry_loop(
+            self, monkeypatch, capsys):
+        started = []
+        monkeypatch.setattr(h, "_start_subscription_retry",
+                            lambda client: started.append(client))
+        client = FakeClient()
+        h.on_connect(client, None, None, 0)
+        h.on_subscribe(client, None, client.mid, (0x80,))
+        assert started == [client]
+        assert "retrying" in capsys.readouterr().out
+
+    def test_retry_waits_for_a_reconnect_when_not_connected(self):
+        client = FakeClient()
+        client.is_connected = lambda: False
+        assert h._subscription_retry(client) is False
+        assert client.subscriptions == []
+
+    def test_pending_subscribe_is_not_sent_twice(self, monkeypatch):
+        monkeypatch.setattr(h, "_PENDING_SUBSCRIBE_MID", 5)
+        client = FakeClient()
+        assert h._subscription_retry(client) is False
+        assert client.subscriptions == []
+
+
+class TestAnnounceOnGrantedSubscription:
+    """The boot receipt belongs after SUBACK, once per process."""
+
+    def _record_announce(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(h, "ANNOUNCED", False)
+        monkeypatch.setattr(h, "announce_online",
+                            lambda *a, **k: calls.append(1))
+        return calls
+
+    def test_refused_connack_does_not_announce(self, monkeypatch):
+        calls = self._record_announce(monkeypatch)
+        h.on_connect(FakeClient(), None, None, 5)
+        assert calls == []
+
+    def test_connack_alone_does_not_announce(self, monkeypatch):
+        calls = self._record_announce(monkeypatch)
+        client = FakeClient()
+        h.on_connect(client, None, None, 0)
+        assert calls == []
+        grant_subscription(client)
+        assert calls == [1]
+
+    def test_refused_suback_does_not_announce(self, monkeypatch):
+        calls = self._record_announce(monkeypatch)
+        client = FakeClient()
+        h.on_connect(client, None, None, 0)
+        h.on_subscribe(client, None, client.mid, (0x80,))
+        assert calls == []
+
+    def test_announce_is_once_per_process(self, monkeypatch):
+        calls = self._record_announce(monkeypatch)
+        client = FakeClient()
+        for _ in range(2):          # a reconnect resubscribes, no second receipt
+            h.on_connect(client, None, None, 0)
+            grant_subscription(client)
+        assert calls == [1]
 
 
 class TestOnConnectAvailability:
@@ -343,7 +575,26 @@ class TestOnConnectAvailability:
         monkeypatch.setattr(h, "AVAILABILITY_THREAD",
                             types.SimpleNamespace(is_alive=lambda: True))
         monkeypatch.setattr(h, "LAST_AVAILABILITY", "online")
+        monkeypatch.setattr(h, "probe_printer_device", lambda path=None: True)
         h.on_connect(client, None, None, 0)
+        grant_subscription(client)
+        assert (("printer/availability", "online"),
+                {"qos": 1, "retain": True}) in published
+
+    def test_granted_subscription_recomputes_a_stale_offline(
+            self, monkeypatch):
+        # A refused subscription left LAST_AVAILABILITY at "offline"; after
+        # the ACL is fixed the grant must publish the live state, not that
+        # stale value (which stayed retained until the next 60s poll).
+        published = []
+        client = FakeClient()
+        client.publish = lambda *a, **k: published.append((a, k))
+        monkeypatch.setattr(h, "AVAILABILITY_THREAD",
+                            types.SimpleNamespace(is_alive=lambda: True))
+        monkeypatch.setattr(h, "probe_printer_device", lambda path=None: True)
+        h.on_connect(client, None, None, 0)
+        monkeypatch.setattr(h, "LAST_AVAILABILITY", "offline")
+        grant_subscription(client)
         assert (("printer/availability", "online"),
                 {"qos": 1, "retain": True}) in published
 
@@ -356,6 +607,7 @@ class TestOnConnectAvailability:
         h.SHUTDOWN.set()
         try:
             h.on_connect(client, None, None, 0)
+            grant_subscription(client)
         finally:
             h.SHUTDOWN.clear()
         assert not any(a[0] == "printer/availability" for a in published)
@@ -401,6 +653,39 @@ class TestConnectWithRetry:
 
         assert h.connect_with_retry(C(), "b", 1, stop=stop,
                                     sleep=lambda d: stop.set()) is False
+
+    def test_stop_during_connect_is_not_reported_as_connected(self):
+        # SIGTERM can land while the CONNACK is in flight; returning True
+        # would send the main loop into the network loop for a dead session.
+        stop = threading.Event()
+        events = []
+
+        class C:
+            def connect(self, *args):
+                stop.set()
+
+            def disconnect(self):
+                events.append("disconnect")
+
+        assert h.connect_with_retry(C(), "b", 1, stop=stop,
+                                    sleep=lambda d: None) is False
+        assert events == ["disconnect"]
+
+    def test_reload_during_connect_is_not_reported_as_connected(self):
+        reload_event = threading.Event()
+        events = []
+
+        class C:
+            def connect(self, *args):
+                reload_event.set()
+
+            def disconnect(self):
+                events.append("disconnect")
+
+        assert h.connect_with_retry(C(), "b", 1, stop=threading.Event(),
+                                    reload_event=reload_event,
+                                    sleep=lambda d: None) is False
+        assert events == ["disconnect"]
 
     def test_reload_mid_retry_dials_the_new_broker_with_new_credentials(self):
         # A broker/login change saved from the panel while the broker is down
@@ -451,6 +736,27 @@ class TestPaperQuery:
         assert h.PAPER_QUERY == b"\x10\x04\x04"
         assert h.POLL_TIMEOUT <= 0.5    # realtime request, short select wait
 
+    def test_regular_file_device_is_left_untouched(self, tmp_path, monkeypatch):
+        # The documented /tmp smoke-test sink is a regular file. Writing DLE
+        # EOT there used to overwrite the captured receipt, and reading the
+        # file back decoded those bytes as sensor status - publishing a
+        # made-up paper state for a "printer" that has no sensors.
+        sink = tmp_path / "receipt.bin"
+        sink.write_bytes(b"captured receipt bytes")
+        monkeypatch.setattr(h, "printer_device", str(sink))
+        assert h.query_paper() is None
+        assert sink.read_bytes() == b"captured receipt bytes"
+
+    def test_character_device_is_still_queried(self, monkeypatch):
+        written = []
+        real_write = os.write
+        monkeypatch.setattr(h, "printer_device", "/dev/null")
+        monkeypatch.setattr(
+            h.os, "write",
+            lambda fd, data: (written.append(data), real_write(fd, data))[1])
+        assert h.query_paper() is None     # /dev/null never answers
+        assert written == [h.PAPER_QUERY]  # but the DLE EOT was sent
+
 
 # ---------------------------------------------------------------- generate_pdf
 
@@ -466,18 +772,42 @@ class TestGeneratePdf:
 
     def test_page_width_follows_the_print_area(self, tmp_path, monkeypatch):
         # 80 mm paper prints 72 mm; the page must not be laid out to the roll
-        # width or the right margin lands outside the raster.
+        # width or the right margin lands outside the raster. The height is
+        # capped at the raster, so inspect the pagesize rather than the return.
         monkeypatch.setattr(h.escpos, "PRINT_AREA_MM", 72)
-        page_height = h.generate_pdf("T", "hi", str(tmp_path / "w.pdf"))
-        assert page_height == pytest.approx(72 * h.mm + 1)
+        sizes = []
+
+        class RecordingCanvas:
+            def __init__(self, path, pagesize):
+                sizes.append(pagesize)
+
+            def setFont(self, *a, **k):
+                pass
+
+            def drawString(self, *a, **k):
+                pass
+
+            def line(self, *a, **k):
+                pass
+
+            def save(self):
+                pass
+
+        monkeypatch.setattr(h.canvas, "Canvas", RecordingCanvas)
+        h.generate_pdf("T", "hi", str(tmp_path / "w.pdf"))
+        assert sizes[0][0] == pytest.approx(72 * h.mm)
+        cap_pt = max(0, h.RASTER_HEIGHT_PX - 4) * 72 / h.RASTER_DPI_Y
+        assert sizes[0][1] <= cap_pt
 
     def test_line_count_drives_height(self, tmp_path):
         pdf = tmp_path / "lines.pdf"
-        message = "\n".join(["abcdefghij"] * 12)
+        # Nine wrapped lines plus title/footer stay under the raster cap, so
+        # the page height still follows the content.
+        message = "\n".join(["abcdefghij"] * 9)
         page_height = h.generate_pdf("T", message, str(pdf))
         # title + footer add two lines beyond the message itself
         assert page_height == pytest.approx(
-            self.MARGIN * h.mm + (12 + 2) * self.LINE_HEIGHT)
+            self.MARGIN * h.mm + (9 + 2) * self.LINE_HEIGHT)
 
     def test_blank_lines_kept_as_vertical_gaps(self, tmp_path):
         pdf_a = tmp_path / "a.pdf"
@@ -631,19 +961,36 @@ class TestGracefulShutdown:
 class TestGeneratePdfLineCap:
     def test_huge_message_makes_a_bounded_page(self, tmp_path):
         height = h.generate_pdf("T", "\n" * 60000, str(tmp_path / "big.pdf"))
-        # still taller than the raster cap (so the truncation warning fires)
-        # but nowhere near 60000 lines
-        cap_pt = h.RASTER_HEIGHT_PX * 72 / h.RASTER_DPI_Y
-        assert height > cap_pt
-        assert height < cap_pt + 12 * 12
+        # The page is never taller than the raster: ghostscript would anchor
+        # an oversized page at the bottom and clip the title off the top.
+        cap_pt = max(0, h.RASTER_HEIGHT_PX - 4) * 72 / h.RASTER_DPI_Y
+        assert height <= cap_pt
+        assert height >= 48 * h.mm + 1
+
+    def test_long_message_keeps_the_title_and_first_lines(
+            self, tmp_path, monkeypatch):
+        # Overlong receipts drop lines from the BOTTOM. The old geometry made
+        # an oversized page, which gs clipped at the top, losing the title.
+        drawn = []
+        monkeypatch.setattr(
+            h.canvas.Canvas, "drawString",
+            lambda self, x, y, text, *a, **k: drawn.append(text))
+        message = "\n".join(f"line{i}" for i in range(100))
+        h.generate_pdf("Title", message, str(tmp_path / "long.pdf"))
+        assert drawn[0] == "Title"
+        assert drawn[1] == "line0"
+        assert drawn[-1] != "line99"
 
     def test_truncation_is_still_warned(self, tmp_path, capsys, monkeypatch):
         monkeypatch.setattr(h.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
             stdout=escpos.selftest_pbm(), returncode=0))
         pdf = tmp_path / "t.pdf"
         height = h.generate_pdf("T", "\n".join(["x"] * 500), str(pdf))
+        out = capsys.readouterr().out
+        assert "dropping the last" in out and "from the bottom" in out
         h.pdf_to_escpos(str(pdf), escpos.EscposSettings(), height)
-        assert "capped to RASTER_HEIGHT_PX" in capsys.readouterr().out
+        # The page already fits the raster, so the gs-side cap must not fire.
+        assert "capped to RASTER_HEIGHT_PX" not in capsys.readouterr().out
 
 
 class TestRejectedMessagesPublished:
@@ -934,12 +1281,16 @@ class TestPrinterDeviceProbe:
         monkeypatch.setattr(h.os, "open", busy)
         assert h.printer_device_status("/dev/usb/lp1")[0] is True
 
-    def test_permission_denied_is_offline_with_the_reason(self, monkeypatch):
+    def test_permission_denied_is_offline_with_the_reason(self, monkeypatch,
+                                                          capsys):
         def denied(path, flags):
             raise OSError(errno.EACCES, "Permission denied")
         monkeypatch.setattr(h.os, "open", denied)
         online, detail = h.printer_device_status("/dev/usb/lp1")
         assert online is False and "Permission denied" in detail
+        # README promises "Printer device check failed" for a permissions
+        # problem; suppressing EACCES made an actionable fault invisible.
+        assert "Printer device check failed" in capsys.readouterr().out
 
     def test_unexpected_errno_is_logged_and_offline(self, monkeypatch, capsys):
         def broken(path, flags):
@@ -971,7 +1322,8 @@ class TestPrintJobPaperSnapshot:
 
         monkeypatch.setattr(h, "generate_pdf", fake_generate)
         monkeypatch.setattr(h, "pdf_to_escpos", fake_to_escpos)
-        monkeypatch.setattr(h, "send_raw_to_printer", lambda data: len(data))
+        monkeypatch.setattr(h, "send_raw_to_printer",
+                            lambda data, device=None: len(data))
         try:
             escpos.apply_paper_width(48)
             h.print_job("Snapshot", "one")
@@ -998,14 +1350,79 @@ class TestPrintJobPaperSnapshot:
             h, "pdf_to_escpos",
             lambda path, settings, h=None, profile=None, width_px=None:
                 seen.append(width_px) or b"\x1b@")
-        monkeypatch.setattr(h, "send_raw_to_printer", lambda data: len(data))
+        monkeypatch.setattr(h, "send_raw_to_printer",
+                            lambda data, device=None: len(data))
         h.print_job("Override", "x")
         assert seen[1] == 512
 
 
+class TestPrintJobDeviceSnapshot:
+    """A printer-device change applies to the next job, never mid-job."""
+
+    def test_device_is_captured_before_rendering(self, monkeypatch):
+        calls = []
+
+        def fake_to_escpos(*args, **kwargs):
+            # The settings watcher switches the global device while this job
+            # is still rendering; the running job must still write to the
+            # device it started with.
+            h.printer_device = "/dev/new"
+            return b"\x1b@"
+
+        monkeypatch.setattr(h, "printer_device", "/dev/original")
+        monkeypatch.setattr(h, "generate_pdf",
+                            lambda *a, **k: 100.0)
+        monkeypatch.setattr(h, "pdf_to_escpos", fake_to_escpos)
+        monkeypatch.setattr(h, "send_raw_to_printer",
+                            lambda data, device=None: calls.append(device))
+        h.print_job("Snapshot", "one")
+        assert calls == ["/dev/original"]
+
+
+class TestRuntimeStatus:
+    def test_writes_live_state_next_to_the_settings(self, settings_file):
+        h.write_runtime_status(availability="online", subscription_ok=True,
+                               device_online=False)
+        with open(settings_store.runtime_status_path(),
+                  encoding="utf-8") as fh:
+            data = json.load(fh)
+        assert data["availability"] == "online"
+        assert data["subscription_ok"] is True
+        assert data["device_online"] is False
+        assert isinstance(data["updated"], float)
+
+    def test_missing_data_directory_is_left_alone(self, tmp_path,
+                                                  monkeypatch):
+        # The handler is not the process that creates the data volume; a
+        # missing directory must not raise or be created here.
+        missing = tmp_path / "not-mounted" / "settings.json"
+        monkeypatch.setattr(settings_store, "SETTINGS_FILE", str(missing))
+        h.write_runtime_status(availability="online")      # must not raise
+        assert not missing.parent.exists()
+
+
+class TestDisconnect:
+    def test_on_disconnect_marks_the_panel_status_offline(
+            self, settings_file, monkeypatch):
+        # Losing the broker must show in /status at once, not at the next
+        # 60s availability poll: without a callback the panel could keep
+        # reporting mqtt_online while every publish was going nowhere.
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "probe"))
+        h.write_runtime_status(availability="online", subscription_ok=True,
+                               device_online=True)
+        h.on_disconnect(None, None, 7)
+        with open(settings_store.runtime_status_path(),
+                  encoding="utf-8") as fh:
+            data = json.load(fh)
+        assert data["availability"] == "offline"
+        assert data["subscription_ok"] is False
+        assert data["device_online"] is True
+
+
 class TestAvailabilityPoll:
     @pytest.fixture(autouse=True)
-    def _setup(self, monkeypatch):
+    def _setup(self, monkeypatch, settings_file):
         monkeypatch.setattr(h, "query_paper", lambda: None)
         h.SHUTDOWN.clear()
         yield
@@ -1028,6 +1445,40 @@ class TestAvailabilityPoll:
 
     def test_present_device_node_is_online(self, monkeypatch):
         assert self._first_publish(monkeypatch, True) == "online"
+
+    def test_refused_subscription_forces_offline(self, monkeypatch):
+        # The device may open fine, but with the command topic denied the
+        # printer cannot receive a job, so "online" would be false comfort.
+        monkeypatch.setattr(h, "SUBSCRIPTION_REFUSED", True)
+        assert self._first_publish(monkeypatch, True) == "offline"
+
+    def test_broker_disconnected_reports_offline(self, monkeypatch):
+        # The device probes fine, but a poll during an outage must not claim
+        # the printer is available or the MQTT link is usable.
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "probe"))
+
+        class Down(RecordingClient):
+            def is_connected(self):
+                return False
+
+        c = Down()
+        h.publish_availability(c, interval=60)
+        path = settings_store.runtime_status_path()
+        data = {}
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                pass
+            if data.get("subscription_ok") is False:
+                break
+            time.sleep(0.01)
+        assert data["availability"] == "offline"
+        assert data["subscription_ok"] is False
+        assert c.events == []          # nothing is published while down
 
     def test_publish_error_does_not_end_the_thread(self, monkeypatch, capsys):
         monkeypatch.setattr(h, "printer_device_status",
@@ -1134,6 +1585,7 @@ class TestDiscovery:
         monkeypatch.setattr(h, "AVAILABILITY_THREAD",
                             types.SimpleNamespace(is_alive=lambda: True))
         h.on_connect(client, None, None, 0)
+        grant_subscription(client)
         configs = [(a, k) for a, k in published
                    if a[0].startswith(h.HA_DISCOVERY_PREFIX + "/")]
         assert len(configs) == 6
@@ -1147,6 +1599,7 @@ class TestDiscovery:
         monkeypatch.setattr(h, "AVAILABILITY_THREAD",
                             types.SimpleNamespace(is_alive=lambda: True))
         h.on_connect(client, None, None, 0)
+        grant_subscription(client)
         assert not any(a[0].startswith("homeassistant/") for a in published)
 
 
@@ -1229,6 +1682,36 @@ class TestSettingsReload:
             monkeypatch.undo()
             importlib.reload(h)
 
+    @pytest.mark.parametrize("key,attr,previous,new", [
+        ("MQTT_BROKER", "broker", "old-broker", "new-broker"),
+        ("MQTT_USERNAME", "username", "old-user", "new-user"),
+        ("MQTT_PASSWORD", "password", "old-pw", "new-pw"),
+    ])
+    def test_reconnect_change_turns_previous_availability_offline(
+            self, monkeypatch, tmp_path, key, attr, previous, new):
+        # The settings watcher disconnects cleanly after a broker/login
+        # change, and a clean DISCONNECT drops the last will. Without an
+        # explicit retained "offline" the old broker keeps saying "online".
+        import importlib
+        path = tmp_path / "settings.json"
+        monkeypatch.setattr(h.settings_store, "SETTINGS_FILE", str(path))
+        monkeypatch.setattr(h, "availability_topic", "printer/availability")
+        monkeypatch.setattr(h, attr, previous)
+        client = RecordingClient()
+        try:
+            changed = h.apply_runtime_settings(env={key: new}, client=client)
+            assert key in changed
+            offline = [event for event in client.events
+                       if event[0] == "publish"
+                       and event[1] == "printer/availability"]
+            assert offline, client.events
+            assert offline[0][2:] == ("offline", 1, True)
+            # awaited, so it reaches the broker being left before DISCONNECT
+            assert ("wait", 2) in client.events
+        finally:
+            monkeypatch.undo()
+            importlib.reload(h)
+
     def test_node_id_can_be_pinned(self, monkeypatch):
         monkeypatch.setattr(h, "HA_NODE_ID", "receiptprinter2")
         monkeypatch.setattr(h, "topic", "kitchen/commands")
@@ -1282,3 +1765,118 @@ class TestSettingsReload:
         finally:
             monkeypatch.undo()
             importlib.reload(h)
+
+
+class TestSettingsWatcher:
+    """The panel's settings file is applied without restarting the handler."""
+
+    @staticmethod
+    def _fingerprint_after_two_reads():
+        calls = {"n": 0}
+
+        def fingerprint(path=None):
+            calls["n"] += 1
+            return ("before",) if calls["n"] <= 2 else ("after",)
+
+        return fingerprint
+
+    def test_change_applies_and_reasserts_the_connection(
+            self, monkeypatch, shutdown_state):
+        monkeypatch.setattr(settings_store, "fingerprint",
+                            self._fingerprint_after_two_reads())
+        applied = []
+        monkeypatch.setattr(
+            h, "apply_runtime_settings",
+            lambda env=None, client=None: applied.append(1) or ["MQTT_BROKER"])
+        disconnected = []
+
+        class Client:
+            def disconnect(self):
+                disconnected.append(True)
+
+        reload_event = threading.Event()
+        thread = h.start_settings_watcher(Client(), reload_event, interval=0.01)
+        deadline = time.time() + 5
+        while not disconnected and time.time() < deadline:
+            time.sleep(0.01)
+        h.SHUTDOWN.set()
+        thread.join(2)
+        assert applied == [1]
+        assert reload_event.is_set()
+        assert disconnected == [True]
+        assert not thread.is_alive()
+
+    def test_change_that_needs_no_reconnect_does_not_disconnect(
+            self, monkeypatch, shutdown_state):
+        monkeypatch.setattr(settings_store, "fingerprint",
+                            self._fingerprint_after_two_reads())
+        applied = []
+        monkeypatch.setattr(
+            h, "apply_runtime_settings",
+            lambda env=None, client=None:
+                applied.append(1) or ["PAPER_WIDTH_MM"])
+        disconnected = []
+
+        class Client:
+            def disconnect(self):
+                disconnected.append(True)
+
+        reload_event = threading.Event()
+        thread = h.start_settings_watcher(Client(), reload_event, interval=0.01)
+        deadline = time.time() + 5
+        while not applied and time.time() < deadline:
+            time.sleep(0.01)
+        h.SHUTDOWN.set()
+        thread.join(2)
+        assert applied == [1]
+        assert not reload_event.is_set()
+        assert disconnected == []
+        assert not thread.is_alive()
+
+
+class TestAvailabilityLock:
+    def test_settings_swap_waits_for_the_poller_lock(self, monkeypatch):
+        # The topic globals are swapped under the poller's lock: a poll in
+        # flight must not read a half-swapped set (old availability topic,
+        # new paper topic) and publish across the two.
+        config = dict(settings_store.DEFAULTS)
+        config["MQTT_TOPIC"] = "new/commands"
+        monkeypatch.setattr(h.settings_store, "effective",
+                            lambda env=None, path=None: config)
+        original_topic = h.topic
+        monkeypatch.setattr(h, "topic", "old/commands")
+        h._AVAIL_LOCK.acquire()
+        finished = threading.Event()
+
+        def swap():
+            h.apply_runtime_settings(env={})
+            finished.set()
+
+        thread = threading.Thread(target=swap)
+        thread.start()
+        try:
+            assert not finished.wait(0.2)
+            assert h.topic == "old/commands"
+        finally:
+            h._AVAIL_LOCK.release()
+            monkeypatch.setattr(h, "topic", original_topic)
+        thread.join(5)
+        assert finished.is_set()
+        assert h.topic == "new/commands"
+
+
+class TestMainLoopThreading:
+    def test_network_loop_runs_on_its_own_thread(self):
+        # Publishing from the worker/poller/panel threads while loop_forever()
+        # runs on the main thread is not supported by paho, so the __main__
+        # block must drive the network loop with loop_start()/loop_stop().
+        tree = ast.parse(inspect.getsource(h))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "__name__ == '__main__'")
+        calls = {node.func.attr for node in ast.walk(main)
+                 if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute)}
+        assert "loop_start" in calls
+        assert "loop_stop" in calls
+        assert "loop_forever" not in calls

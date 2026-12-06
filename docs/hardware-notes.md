@@ -112,9 +112,11 @@ all: availability opens `PRINTER_DEVICE` for writing and closes it again
 There is no queue and therefore nothing that could disagree with the device.
 
 Regression gate: `scripts/smoke_test.sh` regenerates the ESC/POS stream
-with real ghostscript in CI; to re-gate against real hardware, capture a
-known-good receipt with `cat /dev/usb/lp1` during a print and byte-diff
-against `printer_mqtt_handler.print_job()` output.
+with real ghostscript in CI. To capture a known-good receipt without a
+reader, start the container with `PRINTER_DEVICE=/tmp/out.bin`, print one
+job, and byte-diff `/tmp/out.bin` against the stream the same pipeline emits
+in-process (`generate_pdf()` then `pdf_to_escpos()`, as the smoke test does).
+A USB printer node is write-only, so `cat /dev/usb/lp1` cannot capture it.
 
 ## Page length (was a PPD matter)
 
@@ -125,8 +127,9 @@ historical lesson still applies: rastertozj padded every job to the full
 declared page length, so with a 210 mm declared page a two-line receipt fed
 eight inches of paper. The reportlab stage sizes each receipt's PDF to its
 own content and the raster is sized from that page, so short receipts stay
-short; `RASTER_HEIGHT_PX` is a hard cap now — a receipt taller than it is
-truncated at the cap line and the handler logs a loud warning, not silence.
+short; `RASTER_HEIGHT_PX` is a hard cap now — a page is never built taller
+than it, so extra message lines are dropped from the bottom (never the title
+or first lines) and the handler logs a loud warning, not silence.
 
 ## Paper sensor
 

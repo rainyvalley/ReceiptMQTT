@@ -1,5 +1,6 @@
-# Keep the container base images (Dockerfile/compose) and the GitHub
-# Actions SHAs current; a weekly pass opens one PR per update.
+# Keep the container base images (Dockerfile/compose), the GitHub Actions
+# SHAs and the Python dependencies current; a weekly pass opens one PR per
+# update.
 version: 2
 updates:
   # Container bases pinned by the Dockerfile/compose in this directory.
@@ -8,6 +9,12 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+  # requirements.txt and requirements-dev.txt. The Docker image installs
+  # these, so an unpatched dependency ships in the image.
+  - package-ecosystem: pip
     directory: "/"
     schedule:
       interval: weekly

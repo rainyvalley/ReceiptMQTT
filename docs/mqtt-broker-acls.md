@@ -23,7 +23,30 @@ For a printer set to `printer_one`, the command topic is
 | `homeassistant/...` | out | Retained discovery configs. |
 
 Keep the printer's own tree. Removing `printer_one/#` from the ACL denies the
-subscription and stops printing, usually without a clear error.
+subscription and stops printing. The app now reports that instead of looking
+healthy: the log says `ERROR: the broker refused the subscription to
+printer_one/commands`, and it publishes a retained `offline` on the
+availability topic. Check the printer login's `topic readwrite` line first.
+
+A denial does not make the MQTT client reconnect, so the app retries the
+subscription every 30 seconds on the live connection. After you fix and reload
+the ACL, the next retry is granted, printing resumes and the retained
+availability returns to `online` without restarting the container.
+
+## Bound the message size
+
+The handler's 1 MiB intake check runs only after paho has read the whole MQTT
+packet, so on its own it cannot bound the container's memory: one huge
+publish (MQTT allows up to about 256 MiB) is buffered before that check sees
+it. Give the broker a per-message ceiling as well:
+
+```conf
+# Mosquitto: refuse messages larger than 1 MiB instead of forwarding them.
+message_size_limit 1048576
+```
+
+The broker then drops an oversized publish before it reaches any client, and
+the in-app check remains the backstop for a broker without such a setting.
 
 The `homeassistant/...` topics are write-only for the app. Home Assistant reads
 them; it never sends print jobs through them.
@@ -53,9 +76,12 @@ homeassistant/sensor/receiptmqtt_printer_one_commands/dropped_total/config
 homeassistant/sensor/receiptmqtt_printer_one_commands/failed_total/config
 ```
 
-`HA_NODE_ID` replaces the derived node with a fixed value. The path then uses
-`receiptmqtt_<HA_NODE_ID>`. This keeps the ACL stable when the command topic
-changes.
+`HA_NODE_ID` replaces the derived node with a fixed value. It is normalized
+the same way as a topic-derived node: lowercased, every run of characters
+that are not letters or digits becomes `_`, and leading/trailing `_` are
+stripped (`Home Node` becomes `home_node`). The path then uses
+`receiptmqtt_<normalised HA_NODE_ID>`. This keeps the ACL stable when the
+command topic changes.
 
 ## ACL, option 1: one line per printer
 

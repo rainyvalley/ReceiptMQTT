@@ -2,7 +2,7 @@
 
 Endpoints:
   /            status, test print and the settings form
-  /status      the device-open probe (online/offline and why), as JSON
+  /status      device probe merged with the handler's live MQTT state, as JSON
   /settings    GET current values, POST changes (paper, broker, login, topics,
                device)
   /test-print  write the escpos selftest raster straight to PRINTER_DEVICE
@@ -64,6 +64,22 @@ def security_headers(response):
         response.headers["Cache-Control"] = "no-store"
     return response
 
+
+@app.errorhandler(settings_store.SettingsUnreadable)
+def unreadable_settings(error):
+    """Explain an unreadable settings file instead of a generic 500.
+
+    Nearly every endpoint calls effective(): the page, /settings, /status and
+    both test buttons. A corrupt or unreadable file would otherwise fail all
+    of them with Flask's stock HTML error page, which names neither the file
+    nor the fix. Return the store's message; API callers also get JSON.
+    """
+    message = str(error)
+    if request.path in ("/", "/index.html"):
+        return Response(message + "\n", 503, mimetype="text/plain")
+    return jsonify({"saved": False, "error": message, "settings": None}), 503
+
+
 panel_admin_user = os.getenv("ADMIN_USER", "admin")
 panel_admin_pass = os.environ.get("ADMIN_PASS", "")
 if not panel_admin_pass:
@@ -74,9 +90,9 @@ def _env_number(name, default, minimum=0):
     return settings_store.env_int(name, default, minimum)
 
 
-# Login lockout: this many wrong passwords from one address within the window
-# locks that address out for LOCKOUT_SECONDS. Set LOGIN_MAX_FAILURES=0 to turn
-# it off.
+# Login lockout: this many wrong passwords for one username from one address
+# within the window locks that pair out for LOCKOUT_SECONDS. A correct
+# password is always accepted. Set LOGIN_MAX_FAILURES=0 to turn it off.
 LOGIN_MAX_FAILURES = _env_number("LOGIN_MAX_FAILURES", 5)
 LOGIN_WINDOW_SECONDS = 300
 LOCKOUT_SECONDS = _env_number("LOGIN_LOCKOUT_SECONDS", 60, minimum=1)
@@ -84,10 +100,24 @@ LOCKOUT_SECONDS = _env_number("LOGIN_LOCKOUT_SECONDS", 60, minimum=1)
 TEST_PRINT_COOLDOWN = _env_number("TEST_PRINT_COOLDOWN", 10)
 
 _THROTTLE_LOCK = threading.Lock()
-_failures = {}          # address -> [monotonic times of recent failures]
-_locked_until = {}      # address -> monotonic time the lockout ends
+_failures = {}          # (address, username) -> [times of recent failures]
+_locked_until = {}      # (address, username) -> time the lockout ends
 _last_test_print = [None]
 MAX_TRACKED_ADDRESSES = 1024
+# One address may only fill this much of _failures with invented usernames.
+# Without a per-address share, one peer could cycle through thousands of
+# names and evict every other counter, including the admin account's.
+MAX_TRACKED_PER_ADDRESS = 32
+
+
+def _lockout_key(addr, username):
+    """Login bookkeeping is per address *and* username.
+
+    Keyed on the address alone, any unauthenticated peer could lock the
+    administrator out of the panel, and every username behind one address
+    (a shared proxy or NAT) shared a single failure budget.
+    """
+    return (addr, username)
 
 
 def reset_state():
@@ -98,52 +128,84 @@ def reset_state():
         _last_test_print[0] = None
 
 
-def _lockout_remaining(addr):
-    """Seconds left on this address's lockout (0 = not locked)."""
+def _lockout_remaining(key):
+    """Seconds left on this address/username's lockout (0 = not locked)."""
     if LOGIN_MAX_FAILURES <= 0:
         return 0
     with _THROTTLE_LOCK:
-        end = _locked_until.get(addr)
+        end = _locked_until.get(key)
         if end is None:
             return 0
         left = end - time.monotonic()
         if left <= 0:
-            del _locked_until[addr]
-            _failures.pop(addr, None)
+            del _locked_until[key]
+            _failures.pop(key, None)
             return 0
         return int(left) + 1
 
 
-def _record_failure(addr):
+def _record_failure(key):
     if LOGIN_MAX_FAILURES <= 0:
         return
+    addr, username = key
     now = time.monotonic()
     with _THROTTLE_LOCK:
-        if len(_failures) >= MAX_TRACKED_ADDRESSES and addr not in _failures:
-            # forget the oldest bookkeeping rather than grow without bound
-            _failures.pop(next(iter(_failures)))
-        recent = [t for t in _failures.get(addr, [])
+        if key not in _failures:
+            # Forget expired counters first: they are the cheapest to drop
+            # and keep a long-running panel from looking full.
+            for stale in [k for k, times in _failures.items()
+                          if not times
+                          or now - times[-1] >= LOGIN_WINDOW_SECONDS]:
+                del _failures[stale]
+            # One address may not fill the shared table with invented
+            # usernames. The admin account is exempt so its own lockout
+            # cannot be starved by the flood.
+            if (username != panel_admin_user
+                    and sum(1 for k in _failures if k[0] == addr)
+                    >= MAX_TRACKED_PER_ADDRESS):
+                return
+            if len(_failures) >= MAX_TRACKED_ADDRESSES:
+                # Make room without letting attacker-controlled filler evict
+                # a live counter - above all the admin account's.
+                same_addr = [k for k in _failures
+                             if k[0] == addr and k[1] != panel_admin_user]
+                others = [k for k in _failures if k[1] != panel_admin_user]
+                if same_addr or others:
+                    del _failures[(same_addr or others)[0]]
+                elif username == panel_admin_user:
+                    # Only admin counters are left; a new admin counter may
+                    # still replace the oldest one.
+                    del _failures[next(iter(_failures))]
+                else:
+                    # Never let a non-admin name displace the admin's
+                    # counter.
+                    return
+        recent = [t for t in _failures.get(key, [])
                   if now - t < LOGIN_WINDOW_SECONDS]
         recent.append(now)
-        _failures[addr] = recent
+        _failures[key] = recent
         if len(recent) >= LOGIN_MAX_FAILURES:
-            if addr not in _locked_until:
+            if key not in _locked_until:
                 # A fresh lock: keep the map bounded too, dropping expired
                 # entries first so a live lock is not evicted needlessly.
-                for stale in [a for a, end in _locked_until.items()
+                for stale in [k for k, end in _locked_until.items()
                               if end <= now]:
                     del _locked_until[stale]
                 if len(_locked_until) >= MAX_TRACKED_ADDRESSES:
-                    _locked_until.pop(next(iter(_locked_until)))
-            _locked_until[addr] = now + LOCKOUT_SECONDS
-            print(f"Control panel: {len(recent)} wrong passwords from {addr}; "
+                    victims = [k for k in _locked_until
+                               if k[1] != panel_admin_user]
+                    del _locked_until[(victims
+                                       or list(_locked_until))[0]]
+            _locked_until[key] = now + LOCKOUT_SECONDS
+            print(f"Control panel: {len(recent)} wrong passwords for "
+                  f"{username!r} from {addr}; "
                   f"locked out for {LOCKOUT_SECONDS}s")
 
 
-def _record_success(addr):
+def _record_success(key):
     with _THROTTLE_LOCK:
-        _failures.pop(addr, None)
-        _locked_until.pop(addr, None)
+        _failures.pop(key, None)
+        _locked_until.pop(key, None)
 
 
 def tls_paths(env=None):
@@ -225,7 +287,12 @@ def publish_test_message(config=None, payload=None, timeout=10):
         client.username_pw_set(config["MQTT_USERNAME"],
                                config["MQTT_PASSWORD"])
     handler.configure_tls(client)
-    client.connect(config["MQTT_BROKER"], handler.broker_port, timeout)
+    # paho's third positional argument is the keepalive, not a connect
+    # deadline; passing `timeout` there left a black-holed broker to the OS
+    # TCP timeout, tying up one of the four gunicorn threads. Set the
+    # library's own socket timeout instead and keep a normal keepalive.
+    client.connect_timeout = timeout
+    client.connect(config["MQTT_BROKER"], handler.broker_port, keepalive=60)
     client.loop_start()
     try:
         info = client.publish(config["MQTT_TOPIC"], payload, qos=1)
@@ -240,8 +307,11 @@ def publish_test_message(config=None, payload=None, timeout=10):
             raise RuntimeError("broker did not acknowledge the test message "
                                f"within {timeout}s")
     finally:
-        client.loop_stop()
+        # disconnect() first: loop_stop() joins the network thread with no
+        # timeout, and closing the connection wakes it instead of letting a
+        # stuck reconnect hold the request past gunicorn's timeout.
         client.disconnect()
+        client.loop_stop()
     return config["MQTT_TOPIC"]
 
 
@@ -259,34 +329,77 @@ def device_probe():
     """(online, detail) for the printer device right now.
 
     There is no queue to ask: ESC/POS bytes go straight to PRINTER_DEVICE, so
-    opening the device is the only status that reflects reality. EBUSY counts
-    as online (a job is using it); see handler.printer_device_status().
+    opening the device is the only device status that reflects reality. EBUSY
+    counts as online (a job is using it); see handler.printer_device_status().
     """
     return handler.printer_device_status(current_device())
+
+
+# The handler's availability poller rewrites this every 60s. Older state is
+# ignored: a stopped handler must not keep /status saying "online". Newer is
+# ignored too, beyond a small clock skew: a future timestamp (clock step)
+# would otherwise stay "fresh" forever after the handler died.
+HANDLER_STATUS_MAX_AGE = 180
+HANDLER_STATUS_MAX_SKEW = 60
+
+
+def handler_status():
+    """The handler process's last written live state, or None.
+
+    /status runs in the web process and cannot read the handler's globals.
+    Missing, corrupt and stale files all read as None so an operator never
+    sees a fabricated status.
+    """
+    path = settings_store.runtime_status_path()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    updated = data.get("updated")
+    if not isinstance(updated, (int, float)):
+        return None
+    age = time.time() - updated
+    if age > HANDLER_STATUS_MAX_AGE or age < -HANDLER_STATUS_MAX_SKEW:
+        return None
+    return data
+
+
+def _unauthorized():
+    return Response(
+        "Authentication required", 401,
+        {"WWW-Authenticate": 'Basic realm="PrintMQTTify"'})
 
 
 def require_auth(f):
     @functools.wraps(f)
     def decorated(*args, **kwargs):
         addr = request.remote_addr or "?"
-        left = _lockout_remaining(addr)
+        auth = request.authorization
+        # A browser's first request has no header at all, and only Basic
+        # carries a username/password pair; Bearer/Digest headers parse with
+        # None fields. None of those is a wrong password, so they are not
+        # counted.
+        if auth is None or auth.type != "basic":
+            return _unauthorized()
+        username = auth.username or ""
+        key = _lockout_key(addr, username)
+        # Check the credentials *before* applying the lockout: a correct
+        # password is never refused, so an unauthenticated peer sending wrong
+        # guesses cannot lock the administrator out of the panel. Keying the
+        # bookkeeping on the username too keeps one user's guesses from
+        # burning another user's budget behind the same address.
+        if check_auth(username, auth.password or ""):
+            _record_success(key)
+            return f(*args, **kwargs)
+        left = _lockout_remaining(key)
         if left:
             return Response("Too many wrong passwords; try again later", 429,
                             {"Retry-After": str(left)})
-        auth = request.authorization
-        # Only Basic carries a username/password pair; Bearer/Digest headers
-        # parse with None fields and must get a 401, not a 500.
-        if (auth is None or auth.type != "basic"
-                or not check_auth(auth.username or "", auth.password or "")):
-            # A browser's first request has no header at all; that is not a
-            # wrong password, so do not count it.
-            if auth is not None:
-                _record_failure(addr)
-            return Response(
-                "Authentication required", 401,
-                {"WWW-Authenticate": 'Basic realm="PrintMQTTify"'})
-        _record_success(addr)
-        return f(*args, **kwargs)
+        _record_failure(key)
+        return _unauthorized()
     return decorated
 
 
@@ -302,9 +415,22 @@ def index():
 @app.route('/status')
 @require_auth
 def status():
-    """Live printer device probe (the only status there is, post-CUPS)."""
+    """Device probe merged with the handler's subscription/availability state.
+
+    Opening the device is not enough: when the broker refuses the command
+    subscription the printer cannot receive a job, and the handler publishes
+    a retained "offline" to Home Assistant. Report the same thing here rather
+    than an "online" that disagrees with it.
+    """
     online, detail = device_probe()
-    return jsonify({"online": online, "device": detail})
+    body = {"online": online, "device": detail}
+    runtime = handler_status()
+    if runtime is not None:
+        subscribed = runtime.get("subscription_ok") is True
+        body["mqtt_online"] = subscribed
+        if not subscribed:
+            body["online"] = False
+    return jsonify(body)
 
 
 @app.route('/test-print', methods=['POST'])

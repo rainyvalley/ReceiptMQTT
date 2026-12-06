@@ -15,6 +15,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 
 SETTINGS_FILE = os.getenv("SETTINGS_FILE") or "/app/data/settings.json"
 
@@ -61,6 +62,11 @@ DEFAULTS = {
 # PRINTER_DEVICE has a second, older environment name; treat both as overrides.
 ENV_NAMES = {"PRINTER_DEVICE": ("PRINTER_DEVICE", "PAPER_DEVICE")}
 
+# Credentials are stored and used exactly as given: leading or trailing spaces
+# can be part of a password, so they must not be trimmed the way hostnames and
+# topics are. Emptiness is still judged on the stripped value.
+RAW_VALUE_KEYS = frozenset({"MQTT_USERNAME", "MQTT_PASSWORD"})
+
 MAX_LENGTHS = {
     "MQTT_BROKER": 253,
     "MQTT_USERNAME": 256,
@@ -83,7 +89,7 @@ def env_value(key, env=None):
     for name in ENV_NAMES.get(key, (key,)):
         raw = env.get(name)
         if raw is not None and raw.strip():
-            return raw.strip()
+            return raw if key in RAW_VALUE_KEYS else raw.strip()
     return None
 
 
@@ -117,8 +123,37 @@ def locked(env=None):
     return {key: env_value(key, env) is not None for key in KEYS}
 
 
+class SettingsUnreadable(RuntimeError):
+    """The settings file exists but cannot be read.
+
+    Treating this as "no settings" silently reverts the broker, login and
+    topics to their defaults, and the next panel save would replace the
+    unreadable file with only the submitted fields. Callers must stop
+    instead: effective() aborts startup and update() refuses to write.
+    """
+
+
+def _unreadable_message(path, exc):
+    """Explain why the file cannot be read and what to fix, for the log."""
+    try:
+        st = os.stat(path)
+        details = (f"owner uid={st.st_uid} gid={st.st_gid}, "
+                   f"mode={oct(stat.S_IMODE(st.st_mode))}")
+    except OSError:
+        details = "file details unavailable"
+    return (f"Cannot read the settings file {path}: {exc} ({details}). "
+            "Refusing to use defaults, because saving them would overwrite "
+            "the stored settings. Fix its owner/mode or remove it.")
+
+
 def stored(path=None):
-    """What the panel has saved. Missing or broken files read as empty."""
+    """What the panel has saved; a missing file is empty.
+
+    Only FileNotFoundError means "nothing saved". Any other OSError (for
+    example EACCES after a root-run save left the file 0600 root-owned) or
+    an invalid JSON document raises SettingsUnreadable: folding those into
+    {} would apply the wrong broker and let the next save destroy the file.
+    """
     path = path or SETTINGS_FILE
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -126,13 +161,29 @@ def stored(path=None):
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        print(f"Ignoring unreadable settings file {path}: {exc}")
-        return {}
+        raise SettingsUnreadable(_unreadable_message(path, exc)) from exc
     if not isinstance(data, dict):
-        print(f"Ignoring settings file {path}: not a JSON object")
-        return {}
+        raise SettingsUnreadable(
+            f"Settings file {path} is not a JSON object; refusing to "
+            "replace it with defaults")
     return {key: str(value) for key, value in data.items()
             if key in KEYS and value is not None}
+
+
+def normalize_prefix(value):
+    """A usable topic prefix, or None when `value` cannot be one.
+
+    Both the panel (validate) and the environment (effective) go through
+    this, so `kitchen/` means `kitchen` in `.env` exactly as it does in the
+    panel instead of building `kitchen//commands`.
+    """
+    value = (value or "").strip().rstrip("/")
+    if (not value or value.startswith(("/", "$"))
+            or any(ch in "#+" for ch in value)
+            or any(ch.isspace() for ch in value)
+            or len(value) > MAX_LENGTHS["MQTT_TOPIC_PREFIX"]):
+        return None
+    return value
 
 
 def effective(env=None, path=None):
@@ -145,9 +196,26 @@ def effective(env=None, path=None):
     """
     saved = stored(path)
     env_prefix = env_value("MQTT_TOPIC_PREFIX", env)
+    if env_prefix is not None:
+        normalized = normalize_prefix(env_prefix)
+        if normalized is None:
+            print(f"Ignoring invalid MQTT_TOPIC_PREFIX={env_prefix!r}; "
+                  "using the saved prefix or the default")
+            env_prefix = None
+        else:
+            env_prefix = normalized
     stored_prefix = saved.get("MQTT_TOPIC_PREFIX")
+    if stored_prefix is not None:
+        normalized = normalize_prefix(stored_prefix)
+        if normalized is None:
+            print(f"Ignoring invalid saved MQTT_TOPIC_PREFIX="
+                  f"{stored_prefix!r}; using the default")
+            stored_prefix = None
+        else:
+            stored_prefix = normalized
     prefix = (env_prefix or stored_prefix or DEFAULTS["MQTT_TOPIC_PREFIX"])
-    # A prefix (from env or panel) replaces older per-topic panel values.
+    # A prefix (from env or panel) replaces older per-topic panel values;
+    # without one, those legacy per-topic values still apply.
     saved_topics = {} if (env_prefix or stored_prefix) else saved
 
     values = {"MQTT_TOPIC_PREFIX": prefix}
@@ -162,7 +230,9 @@ def effective(env=None, path=None):
         elif key in TOPIC_SUFFIXES:
             values[key] = f"{prefix}/{TOPIC_SUFFIXES[key]}"
         else:
-            values[key] = saved_topics.get(key, DEFAULTS[key])
+            # Non-topic values always come from the whole saved file, whether
+            # or not a prefix masked the old per-topic entries above.
+            values[key] = saved.get(key, DEFAULTS[key])
     return values
 
 
@@ -201,7 +271,12 @@ def validate(values):
     for key, raw in values.items():
         if key not in KEYS:
             continue
-        value = "" if raw is None else str(raw).strip()
+        if raw is None:
+            value = ""
+        elif key in RAW_VALUE_KEYS:
+            value = str(raw)
+        else:
+            value = str(raw).strip()
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
             errors.append(f"{key} contains control characters")
             continue
@@ -235,12 +310,11 @@ def validate(values):
                 errors.append("MQTT_BROKER must be a hostname or address")
                 continue
         elif key == "MQTT_TOPIC_PREFIX":
-            value = value.rstrip("/")
-            if (not value or value.startswith(("/", "$"))
-                    or any(ch in "#+" for ch in value)
-                    or any(ch.isspace() for ch in value)):
+            normalized = normalize_prefix(value)
+            if normalized is None:
                 errors.append("MQTT_TOPIC_PREFIX must be a plain topic prefix")
                 continue
+            value = normalized
         elif key in TOPIC_KEYS:
             # These are publish topics, so wildcards are not valid, and a
             # leading $ would aim at the broker's own topics.
@@ -267,8 +341,28 @@ def save(values, path=None):
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(values, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            # Flush the bytes to disk before the rename publishes the name.
+            # os.replace() alone is only atomic against a crash of this
+            # process, not a power loss: without this fsync a crash can leave
+            # an empty settings.json, which is unreadable and makes the
+            # entrypoint's supervisor restart in a loop.
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        # Persist the directory entry for the rename as well (best effort:
+        # some filesystems do not allow fsync on a directory).
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -277,22 +371,54 @@ def save(values, path=None):
         raise
 
 
+# Panel requests each run in their own gunicorn thread. Without this lock two
+# concurrent saves both read the same file and the later write silently
+# discards the other save's field (a lost update).
+_UPDATE_LOCK = threading.Lock()
+
+
 def update(values, env=None, path=None):
     """Validate and store panel changes; environment-locked keys are ignored."""
     path = path or SETTINGS_FILE
     locks = locked(env)
     wanted = {key: value for key, value in values.items() if key in KEYS}
+    # The panel always posts its prefilled device along with the field the
+    # operator edited. When that prefill is unchanged there is nothing to
+    # validate: the device may be unplugged, or missing from a plain
+    # `docker run` that did not map it, and re-checking it would block every
+    # unrelated save. Mirrors the unchanged-prefix handling below.
+    if not locks.get("PRINTER_DEVICE") and "PRINTER_DEVICE" in wanted:
+        submitted = wanted["PRINTER_DEVICE"]
+        submitted = "" if submitted is None else str(submitted).strip()
+        try:
+            current_device = effective(env, path)["PRINTER_DEVICE"]
+        except SettingsUnreadable:
+            current_device = None       # stored() below reports it
+        if current_device is not None and submitted == current_device:
+            del wanted["PRINTER_DEVICE"]
     ignored = sorted(key for key in wanted if locks[key])
     clean, errors = validate({k: v for k, v in wanted.items() if not locks[k]})
     if errors:
         return {"saved": False, "errors": errors, "ignored_locked": ignored}
-    merged = stored(path)
-    if "MQTT_TOPIC_PREFIX" in clean:
-        # The prefix now owns every topic; drop older per-topic panel values.
-        for key in TOPIC_KEYS:
-            merged.pop(key, None)
-    merged.update(clean)
-    save(merged, path)
+    with _UPDATE_LOCK:
+        merged = stored(path)
+        if "MQTT_TOPIC_PREFIX" in clean:
+            # The prefix now owns every topic, but the panel always submits its
+            # prefilled prefix. Drop older per-topic panel values only when the
+            # prefix actually changes; otherwise a save of an unrelated field
+            # (paper width, say) would silently delete custom topic settings.
+            previous_prefix = (merged.get("MQTT_TOPIC_PREFIX")
+                               or DEFAULTS["MQTT_TOPIC_PREFIX"])
+            if clean["MQTT_TOPIC_PREFIX"] != previous_prefix:
+                for key in TOPIC_KEYS:
+                    merged.pop(key, None)
+            elif "MQTT_TOPIC_PREFIX" not in merged:
+                # Submitting the prefilled default is not a change. Not storing
+                # it keeps the file's legacy per-topic values in effect instead
+                # of letting an all-default prefix mask them.
+                del clean["MQTT_TOPIC_PREFIX"]
+        merged.update(clean)
+        save(merged, path)
     return {"saved": True, "errors": [], "ignored_locked": ignored}
 
 
@@ -301,6 +427,17 @@ def runtime_env(env=None, path=None):
     merged = dict(os.environ if env is None else env)
     merged.update(effective(env, path))
     return merged
+
+
+def runtime_status_path(path=None):
+    """Where the handler writes live state for the panel's /status.
+
+    Next to the settings file, so the panel and the handler (separate
+    processes) share it with no extra mount or environment variable.
+    """
+    settings = path or SETTINGS_FILE
+    return os.path.join(os.path.dirname(settings) or ".",
+                        "handler-status.json")
 
 
 def fingerprint(path=None):

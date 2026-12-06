@@ -1,4 +1,7 @@
 **/__pycache__/
+.pytest_cache/
+.ruff_cache/
+.crush/
 
 # Never ship credentials, history, local certs or dev-only files.
 .env

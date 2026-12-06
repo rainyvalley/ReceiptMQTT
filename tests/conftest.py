@@ -14,6 +14,20 @@ sys.path.insert(0, str(APP_DIR))
 os.environ.setdefault("ADMIN_PASS", "test-panel-pass")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_intake_log():
+    """The per-message intake log throttle is process-global.
+
+    Every test must start able to print its first intake line; otherwise the
+    order of the suite (all inside one throttle window) would decide which
+    capsys assertions see their line.
+    """
+    import printer_mqtt_handler
+
+    printer_mqtt_handler.reset_intake_log()
+    yield
+
+
 @pytest.fixture
 def settings_file(tmp_path, monkeypatch):
     """An isolated settings file with every settings environment variable off.

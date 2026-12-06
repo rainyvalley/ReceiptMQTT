@@ -5,11 +5,13 @@ conftest.py seeds a test value before these imports.
 """
 
 import json
+import time
 
 import pytest
 
 import escpos
 import printer_mqtt_handler as h
+import settings_store
 import web_control_panel as w
 
 
@@ -78,8 +80,17 @@ class TestRequireAuth:
         assert resp.status_code == 401
 
 
+def write_handler_status(**fields):
+    """Write the handler's runtime status file the panel reads."""
+    fields.setdefault("updated", time.time())
+    with open(settings_store.runtime_status_path(), "w",
+              encoding="utf-8") as fh:
+        json.dump(fields, fh)
+
+
 class TestStatus:
-    def test_returns_json_with_device_probe(self, client, monkeypatch):
+    def test_returns_json_with_device_probe(self, client, settings_file,
+                                            monkeypatch):
         monkeypatch.setattr(h, "printer_device_status",
                             lambda path=None: (True, "/dev/null open OK"))
         resp = client.get("/status", headers=auth_pair())
@@ -87,13 +98,68 @@ class TestStatus:
         body = json.loads(resp.data)
         assert body == {"online": True, "device": "/dev/null open OK"}
 
-    def test_offline_probe_reports_the_reason(self, client, monkeypatch):
+    def test_offline_probe_reports_the_reason(self, client, settings_file,
+                                              monkeypatch):
         monkeypatch.setattr(
             h, "printer_device_status",
             lambda path=None: (False, f"{path}: No such file or directory"))
         body = json.loads(client.get("/status", headers=auth_pair()).data)
         assert body["online"] is False
         assert "No such file" in body["device"]
+
+    def test_refused_subscription_reports_offline(self, client, settings_file,
+                                                  monkeypatch):
+        # The device opens, but the broker denied the command topic, so no
+        # job can arrive and the handler publishes retained "offline".
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "/dev/null open OK"))
+        write_handler_status(availability="offline", subscription_ok=False)
+        body = json.loads(client.get("/status", headers=auth_pair()).data)
+        assert body["online"] is False
+        assert body["mqtt_online"] is False
+        assert body["device"] == "/dev/null open OK"
+
+    def test_granted_subscription_reports_online(self, client, settings_file,
+                                                 monkeypatch):
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "/dev/null open OK"))
+        write_handler_status(availability="online", subscription_ok=True)
+        body = json.loads(client.get("/status", headers=auth_pair()).data)
+        assert body["online"] is True
+        assert body["mqtt_online"] is True
+
+    def test_stale_handler_status_is_ignored(self, client, settings_file,
+                                             monkeypatch):
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "/dev/null open OK"))
+        write_handler_status(
+            updated=time.time() - w.HANDLER_STATUS_MAX_AGE - 5,
+            availability="offline", subscription_ok=False)
+        body = json.loads(client.get("/status", headers=auth_pair()).data)
+        assert body == {"online": True, "device": "/dev/null open OK"}
+
+    def test_corrupt_handler_status_is_ignored(self, client, settings_file,
+                                               monkeypatch):
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "/dev/null open OK"))
+        with open(settings_store.runtime_status_path(), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{not json")
+        body = json.loads(client.get("/status", headers=auth_pair()).data)
+        assert body == {"online": True, "device": "/dev/null open OK"}
+
+    def test_future_dated_handler_status_is_ignored(self, client, settings_file,
+                                                    monkeypatch):
+        # A clock step can leave "updated" ahead of now; without a skew bound
+        # that timestamp would look fresh for its whole lifetime, so a dead
+        # handler's last "offline" would keep overriding the live probe.
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "/dev/null open OK"))
+        write_handler_status(
+            updated=time.time() + w.HANDLER_STATUS_MAX_SKEW + 30,
+            availability="offline", subscription_ok=False)
+        body = json.loads(client.get("/status", headers=auth_pair()).data)
+        assert body == {"online": True, "device": "/dev/null open OK"}
 
 
 class TestTestPrint:
@@ -218,17 +284,34 @@ class TestLoginLockout:
         assert resp.status_code == 429
         assert int(resp.headers["Retry-After"]) >= 1
 
-    def test_correct_password_also_refused_while_locked(self, client):
+    def test_correct_password_accepted_while_locked(self, client):
+        # The lockout throttles wrong guesses; it must not lock the
+        # administrator out. An unauthenticated peer that sends failures for
+        # the admin username (they can guess it) would otherwise deny the
+        # admin access from that address. Authenticate first, then throttle.
         for _ in range(w.LOGIN_MAX_FAILURES):
             client.get("/", headers=auth_pair(password="no"))
-        assert client.get("/", headers=auth_pair()).status_code == 429
+        assert client.get("/", headers=auth_pair(password="no")).status_code == 429
+        assert client.get("/", headers=auth_pair()).status_code == 200
+
+    def test_one_username_cannot_lock_out_another(self, client):
+        # Bookkeeping is keyed on the username as well as the address, so
+        # guesses for other names do not exhaust the admin's budget (they can
+        # share an address behind a proxy or NAT).
+        for _ in range(w.LOGIN_MAX_FAILURES):
+            assert client.get("/", headers=auth_pair(user="root", password="no")
+                              ).status_code == 401
+        assert client.get("/", headers=auth_pair()).status_code == 200
+        assert client.get("/", headers=auth_pair(password="no")).status_code == 401
 
     def test_lockout_expires(self, client, monkeypatch):
         now = [500.0]
         monkeypatch.setattr(w.time, "monotonic", lambda: now[0])
         for _ in range(w.LOGIN_MAX_FAILURES):
             client.get("/", headers=auth_pair(password="no"))
+        assert client.get("/", headers=auth_pair(password="no")).status_code == 429
         now[0] += w.LOCKOUT_SECONDS + 1
+        assert client.get("/", headers=auth_pair(password="no")).status_code == 401
         assert client.get("/", headers=auth_pair()).status_code == 200
 
     def test_success_resets_the_count(self, client):
@@ -260,13 +343,45 @@ class TestLoginLockout:
 
     def test_tracking_table_is_bounded(self, client, monkeypatch):
         monkeypatch.setattr(w, "MAX_TRACKED_ADDRESSES", 5)
+        # Drive every address past the threshold: with one attempt each,
+        # no lockout is ever recorded and the _locked_until assertion below
+        # could not fail even if its eviction were removed.
         for i in range(20):
+            for _ in range(w.LOGIN_MAX_FAILURES):
+                client.get("/", headers=auth_pair(password="no"),
+                           environ_base={"REMOTE_ADDR": f"203.0.113.{i}"})
+        # Both tables hold bookkeeping keyed by (address, username); a flood
+        # must not grow either without bound, and this checks that they are
+        # actually populated (not vacuously empty).
+        assert 0 < len(w._failures) <= 5
+        assert 0 < len(w._locked_until) <= 5
+
+    def test_username_flood_cannot_evict_the_admin_counter(
+            self, client, monkeypatch):
+        # The old eviction dropped the oldest entry unconditionally, so one
+        # peer could invent usernames to flush the admin counter before its
+        # fifth guess and never be locked out.
+        monkeypatch.setattr(w, "MAX_TRACKED_ADDRESSES", 8)
+        monkeypatch.setattr(w, "MAX_TRACKED_PER_ADDRESS", 4)
+        for i in range(8):
             client.get("/", headers=auth_pair(password="no"),
-                       environ_base={"REMOTE_ADDR": f"203.0.113.{i}"})
-        assert len(w._failures) <= 5
-        # lockouts are remembered in a second table; a flood of addresses
-        # must not grow it without bound either
-        assert len(w._locked_until) <= 5
+                       environ_base={"REMOTE_ADDR": f"198.51.100.{i}"})
+        assert len(w._failures) == 8
+        for i in range(50):
+            client.get("/", headers=auth_pair(user=f"user{i}", password="no"))
+        for _ in range(w.LOGIN_MAX_FAILURES):
+            assert client.get("/", headers=auth_pair(password="no")
+                              ).status_code == 401
+        assert client.get("/", headers=auth_pair(password="no")).status_code == 429
+        assert len(w._failures) <= 8
+        assert len(w._locked_until) <= 8
+
+    def test_one_address_cannot_fill_the_table_with_usernames(
+            self, client, monkeypatch):
+        monkeypatch.setattr(w, "MAX_TRACKED_PER_ADDRESS", 4)
+        for i in range(100):
+            client.get("/", headers=auth_pair(user=f"user{i}", password="no"))
+        assert sum(1 for k in w._failures if k[0] == "127.0.0.1") == 4
 
 
 def test_startup_note_mentions_plain_http():
@@ -346,7 +461,10 @@ def test_gunicorn_serves_https_with_generated_cert(tmp_path):
     subprocess.run([str(root / "scripts" / "make-cert.sh"), str(tmp_path)],
                    check=True, capture_output=True)
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-    env = dict(__import__("os").environ, ADMIN_PASS="pw")
+    # A fresh settings path keeps the probe's JSON independent of whatever
+    # /app/data/settings.json holds on the host.
+    env = dict(__import__("os").environ, ADMIN_PASS="pw",
+               SETTINGS_FILE=str(tmp_path / "settings.json"))
     p = subprocess.Popen(
         [sys.executable, "-m", "gunicorn", "--chdir", str(root / "app"),
          "--bind", f"127.0.0.1:{port}", "--certfile", str(tmp_path / "panel.crt"),
@@ -361,10 +479,13 @@ def test_gunicorn_serves_https_with_generated_cert(tmp_path):
             try:
                 with urllib.request.urlopen(req, context=ctx, timeout=2) as r:
                     assert r.status == 200
+                    body = json.loads(r.read())
+                    assert "online" in body
                 break
             except urllib.error.HTTPError as e:
-                assert e.code in (200, 500, 503)  # TLS worked; probe result varies
-                break
+                # An error status is not "TLS worked": it means the panel
+                # itself is broken, and the old assertion hid that.
+                pytest.fail(f"HTTPS panel returned HTTP {e.code}")
             except (urllib.error.URLError, ConnectionError):
                 time.sleep(0.2)
         else:
@@ -467,6 +588,50 @@ class TestSettingsEndpoints:
         assert resp.status_code == 400
 
 
+class TestUnreadableSettings:
+    """A settings file that cannot be parsed must say so, not 500.
+
+    effective() is called by the page, /settings, /status and both test
+    buttons, so one error handler has to give each caller an actionable
+    message instead of Flask's stock HTML page.
+    """
+
+    def _break(self, settings_file):
+        settings_file.write_text("{not json", encoding="utf-8")
+
+    def test_page_explains_the_problem(self, client, settings_file):
+        self._break(settings_file)
+        resp = client.get("/", headers=auth_pair())
+        assert resp.status_code == 503
+        text = resp.get_data(as_text=True)
+        assert str(settings_file) in text
+        assert "remove it" in text
+
+    def test_status_is_json(self, client, settings_file):
+        self._break(settings_file)
+        resp = client.get("/status", headers=auth_pair())
+        assert resp.status_code == 503
+        assert str(settings_file) in json.loads(resp.data)["error"]
+
+    def test_settings_get_is_json(self, client, settings_file):
+        self._break(settings_file)
+        resp = client.get("/settings", headers=auth_pair())
+        assert resp.status_code == 503
+        body = json.loads(resp.data)
+        assert body["saved"] is False
+        assert str(settings_file) in body["error"]
+
+    def test_settings_post_is_refused_without_touching_the_file(
+            self, client, settings_file):
+        self._break(settings_file)
+        resp = client.post("/settings", headers=post_pair(),
+                           data={"PAPER_WIDTH_MM": "80"})
+        assert resp.status_code == 503
+        assert json.loads(resp.data)["saved"] is False
+        # update() must not replace an unreadable file with a partial save.
+        assert settings_file.read_text(encoding="utf-8") == "{not json"
+
+
 class TestTestMessage:
     def test_requires_auth_and_csrf(self, client):
         assert client.post("/test-message").status_code == 401
@@ -516,9 +681,12 @@ class TestPublishTestMessage:
 
             def connect(self, host, port, keepalive):
                 events["connect"] = (host, port, keepalive)
+                events["connect_timeout"] = getattr(self, "connect_timeout", None)
+                events.setdefault("order", []).append("connect")
 
             def loop_start(self):
                 events["started"] = True
+                events.setdefault("order", []).append("loop_start")
 
             def publish(self, topic, payload, qos):
                 events["publish"] = (topic, payload, qos)
@@ -526,9 +694,11 @@ class TestPublishTestMessage:
 
             def loop_stop(self):
                 events["stopped"] = True
+                events.setdefault("order", []).append("loop_stop")
 
             def disconnect(self):
                 events["disconnected"] = True
+                events.setdefault("order", []).append("disconnect")
 
         return Fake()
 
@@ -543,10 +713,18 @@ class TestPublishTestMessage:
         assert topic == "kitchen/commands"
         assert events["auth"] == ("kitchen", "secret")
         assert events["connect"][0] == "192.0.2.10"
+        # The third positional argument is the keepalive; `timeout` is the
+        # socket connect deadline, which paho exposes as connect_timeout.
+        assert events["connect"][2] == 60
+        assert events["connect_timeout"] == 7
         assert events["publish"][0] == "kitchen/commands"
         assert events["publish"][1] == "job" and events["publish"][2] == 1
         assert events["waited"] == 7
         assert events["stopped"] is True and events["disconnected"] is True
+        # loop_stop() joins the network thread with no timeout, so the
+        # connection has to be closed first or a stuck reconnect hangs it.
+        assert events["order"].index("disconnect") < events["order"].index(
+            "loop_stop")
 
     def test_anonymous_when_no_login(self, monkeypatch):
         events = {}

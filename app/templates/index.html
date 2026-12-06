@@ -90,7 +90,10 @@
             try {
                 const response = await fetch('/settings');
                 if (!response.ok) {
-                    output.textContent = 'Could not read settings: HTTP ' + response.status;
+                    let detail = '';
+                    try { detail = (await response.json()).error || ''; } catch (err) { /* not JSON */ }
+                    output.textContent = 'Could not read settings: '
+                        + (detail || ('HTTP ' + response.status));
                     return;
                 }
                 const data = await response.json();
@@ -157,9 +160,16 @@
         });
 
         document.getElementById('status-btn').addEventListener('click', async () => {
-            const response = await fetch('/status');
-            const data = await response.json();
-            document.getElementById('status-output').textContent = JSON.stringify(data, null, 2);
+            const output = document.getElementById('status-output');
+            try {
+                const response = await fetch('/status');
+                const data = await response.json();
+                output.textContent = response.ok
+                    ? JSON.stringify(data, null, 2)
+                    : ('Status unavailable: ' + (data.error || ('HTTP ' + response.status)));
+            } catch (err) {
+                output.textContent = 'Status unavailable: could not reach the panel.';
+            }
         });
 
         document.getElementById('test-message-form').addEventListener('submit', async (e) => {

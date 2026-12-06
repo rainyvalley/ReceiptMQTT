@@ -7,6 +7,7 @@ import errno
 import os
 import re
 import select
+import stat
 import subprocess
 import sys
 import tempfile
@@ -215,8 +216,9 @@ def discovery_messages():
 # Default receipt printer settings: ghostscript renders the reportlab PDF at
 # 203 dpi into a 384 px wide raster (48 mm roll), matching the old PPD's
 # X48MMY60MM page. The raster height is sized per receipt from the PDF page
-# height; RASTER_HEIGHT_PX is a hard cap - taller receipts are truncated
-# with a loud warning, not silently cut.
+# height; RASTER_HEIGHT_PX is a hard cap. generate_pdf never builds a page
+# taller than it: extra message lines are dropped from the BOTTOM with a
+# loud warning, so the title and first lines always print.
 RASTER_DPI_X = _env_int("RASTER_DPI_X", 203)
 RASTER_DPI_Y = _env_int("RASTER_DPI_Y", 203)
 RASTER_WIDTH_PX = _env_int("RASTER_WIDTH_PX", escpos.PAPER_WIDTH_PX)
@@ -228,13 +230,15 @@ def apply_runtime_settings(env=None, client=None):
 
     Environment overrides are resolved by settings_store, so a value set in
     `.env` or Compose still wins over anything saved from the panel. When a
-    client is given, the old availability topic is cleared so Home Assistant
-    does not keep reading a retained "online" that nothing updates any more.
+    client is given and a reconnect is needed, the retained "online" on the
+    broker being left is turned into "offline" first: the settings watcher
+    disconnects cleanly, and a clean DISCONNECT discards the last will.
     """
     global broker, username, password, printer_device, RASTER_WIDTH_PX
     global topic, availability_topic, paper_topic, paper_low_topic
     global last_error_topic, dropped_total_topic, failed_total_topic
     config = settings_store.effective(env)
+    previous_availability = availability_topic
     changed = []
 
     if broker != config["MQTT_BROKER"]:
@@ -250,26 +254,49 @@ def apply_runtime_settings(env=None, client=None):
         printer_device = config["PRINTER_DEVICE"]
         changed.append("PRINTER_DEVICE")
 
-    for key, name in TOPIC_GLOBALS.items():
-        if globals()[name] != config[key]:
-            if client is not None:
-                # Drop retained values that would otherwise linger: the old
-                # availability topic, and the discovery configs of the old
-                # entity prefix when the command topic moves.
-                stale = []
-                if key == "MQTT_AVAILABILITY_TOPIC":
-                    stale.append(globals()[name])
-                if (key == "MQTT_TOPIC"
-                        and discovery_node(globals()[name])
-                        != discovery_node(config[key])):
-                    stale.extend(discovery_topics())
-                for stale_topic in stale:
-                    try:
-                        client.publish(stale_topic, b"", qos=1, retain=True)
-                    except Exception:
-                        pass
-            globals()[name] = config[key]
-            changed.append(key)
+    # Swap the topic globals and clear the retained state they described
+    # under the same lock the availability poller uses. Otherwise a poll in
+    # flight can read a half-swapped set (old availability topic, new paper
+    # topic) and publish across the two.
+    with _AVAIL_LOCK:
+        for key, name in TOPIC_GLOBALS.items():
+            if globals()[name] != config[key]:
+                if client is not None:
+                    # Drop discovery configs of the old entity prefix when the
+                    # command topic moves. Availability is handled after the
+                    # loop, because a broker/login change moves it to a
+                    # different broker without changing the topic string.
+                    if (key == "MQTT_TOPIC"
+                            and discovery_node(globals()[name])
+                            != discovery_node(config[key])):
+                        for stale_topic in discovery_topics():
+                            try:
+                                client.publish(stale_topic, b"", qos=1,
+                                               retain=True)
+                            except Exception:
+                                pass
+                globals()[name] = config[key]
+                changed.append(key)
+
+        if client is not None and any(key in changed for key in RECONNECT_KEYS):
+            # The watcher disconnects this client right after us; a clean
+            # DISCONNECT makes the broker discard the will, so the retained
+            # availability on the broker being left would stay "online"
+            # forever. Publish "offline" to the topic in effect before the
+            # change and wait briefly (as graceful_shutdown does) so it
+            # reaches that broker.
+            if previous_availability:
+                try:
+                    info = client.publish(previous_availability, "offline",
+                                          qos=1, retain=True)
+                    wait = getattr(info, "wait_for_publish", None)
+                    if wait is not None:
+                        try:
+                            wait(2)
+                        except TypeError:
+                            wait()
+                except Exception as e:
+                    print(f"Could not publish offline before reconnecting: {e}")
 
     paper = _paper_width(config)
     if escpos.PAPER_WIDTH_MM != paper:
@@ -336,15 +363,26 @@ def configure_tls(client, env=None):
     System CAs are used unless MQTT_TLS_CA names a CA bundle file.
     MQTT_TLS_INSECURE=1 skips hostname verification (certificates are still
     required to chain to the CA) - for lab brokers only. All opt-in.
+
+    paho remembers TLS on the client and raises ValueError ("SSL/TLS has
+    already been configured.") on any second tls_set(). This runs before
+    every connect attempt and again when the panel changes the settings, so
+    configure once per client; MQTT_TLS, MQTT_TLS_CA and MQTT_TLS_INSECURE
+    come from the environment and cannot change while the process runs.
     """
     env = os.environ if env is None else env
     if not _env_bool("MQTT_TLS", False, env):
         return False
+    if getattr(client, "_printmqttify_tls_configured", False) is True:
+        return True
     ca = (env.get("MQTT_TLS_CA") or "").strip()
     if ca:
         client.tls_set(ca_certs=ca)
     else:
         client.tls_set()
+    # Set only after tls_set() succeeded, so a failure (for example a CA
+    # file that is not there yet) is retried on the next attempt.
+    client._printmqttify_tls_configured = True
     if _env_bool("MQTT_TLS_INSECURE", False, env):
         client.tls_insecure_set(True)
         print("WARNING: MQTT_TLS_INSECURE is on; broker hostname is NOT verified")
@@ -360,7 +398,8 @@ MAX_QUEUED_MESSAGES = _env_int("MAX_QUEUED_MESSAGES", 256)
 # flood of messages from tying up the printer and ghostscript for hours.
 MAX_JOBS_PER_MINUTE = _env_int("MAX_JOBS_PER_MINUTE", 30)
 SHUTDOWN_JOIN_TIMEOUT = 10   # seconds to wait for the worker on exit
-# Print a short "online" receipt after the first successful broker connect.
+# Print a short "online" receipt after the first broker connection whose
+# command subscription the broker granted.
 # A missing device or empty paper only logs a failed job; the handler still
 # comes online. BOOT_RECEIPT=0 turns the paper receipt off.
 BOOT_RECEIPT = _env_bool("BOOT_RECEIPT", True)
@@ -371,24 +410,35 @@ ERROR_DETAIL_CAP = 120    # chars of exception text echoed
 
 _CLIENT = None            # set by __main__ once the paho client exists
 
+# paho 2.x returns an MQTTErrorCode from subscribe(); 1.x returns an int. Both
+# compare equal to zero on success, but only 2.x defines the name.
+MQTT_ERR_SUCCESS = (getattr(mqtt, "MQTT_ERR_SUCCESS", 0)
+                    if mqtt is not None else 0)
+
 
 def _safe_publish(topic_, payload, retain=True, qos=1):
-    """Fire-and-forget publish: paho queues it, we never wait. Any error is
-    logged and swallowed - observability must not take down a worker."""
+    """Fire-and-forget publish: paho queues it, we never wait.
+
+    Returns True when the message was queued, False otherwise. Errors are
+    logged and swallowed - observability must not take down a worker - but
+    the return value lets coalescing callers keep a failed update pending.
+    """
     client = _CLIENT
     if client is None:
-        return
+        return False
     try:
         info = client.publish(topic_, payload, qos=qos, retain=retain)
         rc = getattr(info, "rc", 0)
-        if rc not in (0, None):
-            if mqtt is not None and rc == mqtt.MQTT_ERR_QUEUE_SIZE:
-                print(f"Could not publish to {topic_}: outbound queue full "
-                      f"(MAX_QUEUED_MESSAGES={MAX_QUEUED_MESSAGES})")
-            else:
-                print(f"Could not publish to {topic_}: error {rc}")
+        if rc in (0, None):
+            return True
+        if mqtt is not None and rc == mqtt.MQTT_ERR_QUEUE_SIZE:
+            print(f"Could not publish to {topic_}: outbound queue full "
+                  f"(MAX_QUEUED_MESSAGES={MAX_QUEUED_MESSAGES})")
+        else:
+            print(f"Could not publish to {topic_}: error {rc}")
     except Exception as e:
         print(f"Could not publish to {topic_}: {e}")
+    return False
 
 
 COUNTER_PUBLISH_INTERVAL = 1.0   # seconds between retained counter updates
@@ -414,11 +464,19 @@ def publish_counters(dropped, failed, force=False):
                 and now - state["published_at"] < COUNTER_PUBLISH_INTERVAL):
             state["dirty"] = True
             return
-        state["client"] = client
-        state["published_at"] = now
-        state["dirty"] = False
-    _safe_publish(dropped_total_topic, str(dropped))
-    _safe_publish(failed_total_topic, str(failed))
+        # Publish the snapshot, not this caller's arguments: another thread
+        # may have stored newer totals already. Holding the lock across the
+        # publish keeps an older snapshot from overtaking a newer one.
+        dropped, failed = state["dropped"], state["failed"]
+        if (_safe_publish(dropped_total_topic, str(dropped))
+                and _safe_publish(failed_total_topic, str(failed))):
+            state["client"] = client
+            state["published_at"] = now
+            state["dirty"] = False
+        else:
+            # The update did not make it to the queue; keep it pending so the
+            # availability poll's flush_counters retries the newest totals.
+            state["dirty"] = True
 
 
 def flush_counters():
@@ -428,11 +486,50 @@ def flush_counters():
         if not state["dirty"]:
             return
         dropped, failed = state["dropped"], state["failed"]
-        state["dirty"] = False
-        state["client"] = _CLIENT
-        state["published_at"] = time.monotonic()
-    _safe_publish(dropped_total_topic, str(dropped))
-    _safe_publish(failed_total_topic, str(failed))
+        if (_safe_publish(dropped_total_topic, str(dropped))
+                and _safe_publish(failed_total_topic, str(failed))):
+            state["dirty"] = False
+            state["client"] = _CLIENT
+            state["published_at"] = time.monotonic()
+
+
+LAST_ERROR_INTERVAL = 1.0   # seconds between retained last_error updates
+_LAST_ERROR_LOCK = threading.Lock()
+_LAST_ERROR_STATE = {"client": None, "published_at": 0.0, "pending": None}
+
+
+def _coalesce_last_error(payload):
+    """Let one last_error update through per interval, holding the newest.
+
+    A flood of drops/rejects would otherwise publish a retained last_error
+    for every message. As with the counters, the first update goes out at
+    once; later ones inside the window replace each other and are flushed by
+    the availability poll (or the next update after the window).
+    """
+    client = _CLIENT
+    now = time.monotonic()
+    with _LAST_ERROR_LOCK:
+        state = _LAST_ERROR_STATE
+        if (client is state["client"]
+                and now - state["published_at"] < LAST_ERROR_INTERVAL):
+            state["pending"] = payload
+            return None
+        state["client"] = client
+        state["published_at"] = now
+        state["pending"] = None
+    return payload
+
+
+def flush_last_error():
+    """Publish the most recent last_error held back by the coalescing window."""
+    with _LAST_ERROR_LOCK:
+        payload = _LAST_ERROR_STATE["pending"]
+        if payload is None:
+            return
+        _LAST_ERROR_STATE["pending"] = None
+        _LAST_ERROR_STATE["client"] = _CLIENT
+        _LAST_ERROR_STATE["published_at"] = time.monotonic()
+    _safe_publish(last_error_topic, json.dumps(payload))
 
 
 def report_event(kind, label, detail, dropped, failed):
@@ -448,13 +545,15 @@ def report_event(kind, label, detail, dropped, failed):
             text = f"{reason}, job {title!r} dropped"
         else:
             text = f"job {title!r} failed: {(detail or '')[:ERROR_DETAIL_CAP]}"
-        _safe_publish(last_error_topic, json.dumps({
+        payload = _coalesce_last_error({
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "kind": kind,
             "message": text,
             "dropped_total": dropped,
             "failed_total": failed,
-        }))
+        })
+        if payload is not None:
+            _safe_publish(last_error_topic, json.dumps(payload))
         publish_counters(dropped, failed)
     except Exception as e:   # never propagate into the worker/network thread
         print(f"Could not report {kind} job: {e}")
@@ -474,6 +573,17 @@ def query_paper():
     """
     fd = None
     try:
+        if not printer_device:
+            return None
+        try:
+            if not stat.S_ISCHR(os.stat(printer_device).st_mode):
+                # Not a printer: the documented /tmp smoke-test sink is a
+                # regular file. Writing DLE EOT there would overwrite the
+                # captured output, and reading the file back would decode its
+                # bytes as sensor status and publish invented paper state.
+                return None
+        except OSError:
+            return None
         fd = os.open(printer_device, os.O_RDWR | os.O_NONBLOCK)
         os.write(fd, PAPER_QUERY)
         response = b""
@@ -507,6 +617,13 @@ def query_paper():
 # _AVAIL_LOCK before every publish, so it cannot re-publish "online" after
 # graceful_shutdown() has published the final "offline".
 SHUTDOWN = threading.Event()
+# Set by graceful_shutdown() once the retained "offline" has been published
+# and the client disconnected. __main__ waits on it before stopping paho's
+# network thread so the final availability publish is not cut short.
+SHUTDOWN_DONE = threading.Event()
+# How long __main__ waits for graceful_shutdown() to finish its final publish
+# before it stops paho's network thread regardless.
+SHUTDOWN_WAIT = 5.0
 _AVAIL_LOCK = threading.Lock()
 # Last availability the poller decided on; re-announced on every (re)connect.
 LAST_AVAILABILITY = "online"
@@ -532,8 +649,11 @@ def printer_device_status(path=None):
     except OSError as e:
         if e.errno in (errno.EBUSY, errno.EAGAIN):
             return True, f"{path} is busy (in use)"
-        if e.errno not in (errno.ENOENT, errno.ENODEV, errno.ENXIO,
-                           errno.EACCES):
+        if e.errno not in (errno.ENOENT, errno.ENODEV, errno.ENXIO):
+            # EACCES is included on purpose: a permissions problem is
+            # actionable and the README promises this line for it. Only a
+            # missing node stays quiet, because an unplugged printer is a
+            # normal state the panel already reports.
             print(f"Printer device check failed for {path}: {e}")
         return False, f"{path}: {e.strerror or e}"
     else:
@@ -546,6 +666,59 @@ def probe_printer_device(path=None):
     return printer_device_status(path)[0]
 
 
+def write_runtime_status(availability=None, subscription_ok=None,
+                         device_online=None):
+    """Best-effort live state for the panel's /status; never raises.
+
+    The panel runs in its own process, so it cannot see this module's
+    globals. It reads this small JSON file instead (see
+    settings_store.runtime_status_path()). A missing, unreadable, corrupt or
+    stale file is handled by the panel, so a failure here is only logged.
+    """
+    directory = os.path.dirname(settings_store.runtime_status_path()) or "."
+    if not os.path.isdir(directory):
+        return                  # panel and handler both need the data volume
+    path = settings_store.runtime_status_path()
+    data = {"updated": time.time()}
+    if availability is not None:
+        data["availability"] = str(availability)
+    if subscription_ok is not None:
+        data["subscription_ok"] = bool(subscription_ok)
+    if device_online is not None:
+        data["device_online"] = bool(device_online)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".handler-status-", dir=directory,
+                                   text=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"Could not write runtime status {path}: {e}")
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def current_availability(client):
+    """"online" or "offline" for the printer right now.
+
+    A lost broker link or a refused command subscription outranks the device
+    probe: no job can arrive and nothing published now reaches the broker, so
+    reporting the device's own health would be a lie. Shared by the poller and
+    the (re)subscribe path so a reconnect never re-announces a stale state.
+    """
+    if not _client_is_connected(client):
+        return "offline"
+    if SUBSCRIPTION_REFUSED:
+        return "offline"
+    return "online" if probe_printer_device() else "offline"
+
+
 def publish_availability(client, interval=60):
     """Publish printer availability periodically.
 
@@ -555,21 +728,36 @@ def publish_availability(client, interval=60):
     """
     def check_printer():
         """"online" or "offline" from the printer device itself."""
-        return "online" if probe_printer_device() else "offline"
+        return current_availability(client)
 
     def poll_once(state):
         global LAST_AVAILABILITY
+        connected = _client_is_connected(client)
         status = check_printer()
 
         # Only log on change; the availability topic is published on every poll
-        LAST_AVAILABILITY = status
+        # LAST_AVAILABILITY is what _on_subscribed() re-announces after a
+        # reconnect, so a poll during an outage must not replace it.
+        if connected:
+            LAST_AVAILABILITY = status
+        write_runtime_status(
+            availability=status,
+            subscription_ok=connected and not SUBSCRIPTION_REFUSED,
+            device_online=probe_printer_device())
         if status != state["status"]:
             print(f"Publishing status: {status}")
             state["status"] = status
         with _AVAIL_LOCK:
             if SHUTDOWN.is_set():
                 return False
-            client.publish(availability_topic, str(status), qos=1, retain=True)
+            if connected:
+                client.publish(availability_topic, str(status), qos=1,
+                               retain=True)
+        if not connected:
+            # Leave the paper state alone while the broker is away: nothing
+            # published now is delivered, and the first connected poll must
+            # re-read it instead of keeping a stale retained value.
+            return True
 
         # Paper sensor. Polled on the same cadence so only one thread
         # ever touches the device. An unanswered query leaves the last
@@ -594,9 +782,11 @@ def publish_availability(client, interval=60):
                 print(f"Publishing paper_low: {low_payload}")
                 state["low"] = low
             client.publish(paper_low_topic, low_payload, qos=1, retain=True)
-        # The counters are coalesced to one publish per second; an event
-        # burst that ended inside that window is flushed on this cadence.
+        # The counters and last_error are coalesced to one publish per
+        # second; an event burst that ended inside that window is flushed on
+        # this cadence.
         flush_counters()
+        flush_last_error()
         return True
 
     def publish_status():
@@ -617,6 +807,20 @@ def publish_availability(client, interval=60):
 
 AVAILABILITY_THREAD = None
 
+# The broker refused the command topic subscription (ACL). No print job can
+# arrive, so the availability poller must not advertise the device as online.
+SUBSCRIPTION_REFUSED = False
+# mid of the SUBSCRIBE awaiting its SUBACK. Callbacks are reused across
+# reconnects, so only a SUBACK for this mid may mark the connection live.
+_PENDING_SUBSCRIBE_MID = None
+# A denied SUBACK does not make paho reconnect, and fixing the broker ACL
+# does not resend it, so retry the subscription on the live connection.
+SUBSCRIBE_RETRY_INTERVAL = 30.0
+SUBSCRIPTION_RETRY_THREAD = None
+# The boot receipt is once per process, and only after a granted SUBACK: a
+# refused broker login or denied subscription must not queue a receipt.
+ANNOUNCED = False
+
 
 def graceful_shutdown(client, publish_timeout=2):
     """Announce offline, then disconnect.
@@ -634,8 +838,13 @@ def graceful_shutdown(client, publish_timeout=2):
         info.wait_for_publish(publish_timeout)
     except Exception as e:
         print(f"Could not publish offline before disconnect: {e}")
-    # Makes loop_forever() return (disconnect also suppresses reconnect)
-    client.disconnect()
+    write_runtime_status(availability="offline", subscription_ok=False)
+    # Stops this connection's network loop (loop_forever() or the thread
+    # started by loop_start()); disconnect also suppresses reconnect.
+    try:
+        client.disconnect()
+    finally:
+        SHUTDOWN_DONE.set()
 
 
 CONNECT_BACKOFF_START = 1.0
@@ -693,7 +902,6 @@ def connect_with_retry(client, host, port, keepalive=60, stop=None, sleep=None,
                 print(f"Could not apply the new connection settings yet: {e}")
         try:
             client.connect(host_, port_, keepalive)
-            return True
         except Exception as e:
             print(f"Cannot reach MQTT broker {host_}:{port_}: {e}; "
                   f"retrying in {delay:g}s")
@@ -711,6 +919,18 @@ def connect_with_retry(client, host, port, keepalive=60, stop=None, sleep=None,
                         break
                     stop.wait(min(RECONNECT_POLL, left))
             delay = min(delay * 2, CONNECT_BACKOFF_MAX)
+            continue
+        # connect() can return after a stop or settings change landed while
+        # the CONNACK was in flight. Reporting success here would make the
+        # caller enter the network loop for a connection it is about to drop.
+        if stop.is_set() or (reload_event is not None
+                             and reload_event.is_set()):
+            try:
+                client.disconnect()
+            except Exception as e:
+                print(f"Could not disconnect after a late stop: {e}")
+            return False
+        return True
     return False
 
 
@@ -786,46 +1006,232 @@ def start_settings_watcher(client, reload_event, interval=2.0):
                 except Exception as e:
                     print(f"Could not reconnect for new settings yet: {e}")
 
-    threading.Thread(target=_loop, name="settings", daemon=True).start()
+    thread = threading.Thread(target=_loop, name="settings", daemon=True)
+    thread.start()
+    return thread
 
 
 def on_connect(client, userdata, flags, rc):
-    """Callback for when the client connects to the MQTT broker."""
-    global AVAILABILITY_THREAD
-    if rc == 0:
-        print("Connected to MQTT broker!")
-        # QoS 1 subscription: paho delivers retained/queued messages at the
-        # subscription QoS, so a QoS 0 default would drop HA's qos-2 publishes
-        # that arrive while the container is disconnected. Clean session
-        # still loses genuine broker-offline messages - that is inherent.
-        client.subscribe(topic, qos=1)
-        # Retained discovery configs: published on every connect so a broker
-        # that lost them (or a renamed topic) still ends up with the right
-        # entities in Home Assistant.
-        if HA_DISCOVERY:
-            for config_topic, config in discovery_messages():
-                client.publish(config_topic, json.dumps(config), qos=1,
-                               retain=True)
-        # Overwrite a retained "offline" (our will, or the broker's after a
-        # drop) now rather than at the next 60s poll.
-        with _AVAIL_LOCK:
-            if not SHUTDOWN.is_set():
-                client.publish(availability_topic, LAST_AVAILABILITY,
-                               qos=1, retain=True)
-        # Make the retained counters exist (0) so HA sensors resolve at once;
-        # force past the coalescing window so a reconnect always republishes.
-        worker = get_worker()
-        publish_counters(worker.dropped, worker.failed, force=True)
-        # Start publishing availability - ONCE. paho calls on_connect again
-        # on every auto-reconnect; spawning the thread here would accumulate
-        # duplicate 60s pollers per outage (and multiply device openers).
-        if AVAILABILITY_THREAD is None or not AVAILABILITY_THREAD.is_alive():
-            AVAILABILITY_THREAD = publish_availability(client)
-    else:
+    """Callback for when the client connects to the MQTT broker.
+
+    A successful CONNACK only means the broker accepted the connection. The
+    handler cannot receive a single print job until the broker also grants
+    the command subscription, which an ACL can refuse. Everything that
+    reports the device as connected/online therefore waits for the SUBACK.
+    """
+    global _PENDING_SUBSCRIBE_MID
+    if rc != 0:
         reason = (mqtt.connack_string(rc) if mqtt is not None
                   else "unknown reason")
         print(f"Failed to connect, return code {rc} ({reason})")
+        return
+    # QoS 1 subscription: paho delivers retained/queued messages at the
+    # subscription QoS, so a QoS 0 default would drop HA's qos-2 publishes
+    # that arrive while the container is disconnected. Clean session
+    # still loses genuine broker-offline messages - that is inherent.
+    try:
+        result, mid = client.subscribe(topic, qos=1)
+    except Exception as e:
+        _PENDING_SUBSCRIBE_MID = None
+        _subscription_refused(client, f"subscribe failed: {e}")
+        return
+    if result != MQTT_ERR_SUCCESS:
+        _PENDING_SUBSCRIBE_MID = None
+        _subscription_refused(client, f"subscribe returned error {result}")
+        return
+    _PENDING_SUBSCRIBE_MID = mid
 
+
+def on_subscribe(client, userdata, mid, granted_qos):
+    """Handle SUBACK; only a granted subscription makes the handler live.
+
+    Without this check an ACL that denies the command topic still produced
+    "Connected to MQTT broker!" and a retained "online", while the broker
+    dropped every job. paho only logs SUBACK at DEBUG, so nothing else saw it.
+    """
+    global _PENDING_SUBSCRIBE_MID
+    if _PENDING_SUBSCRIBE_MID is None or mid != _PENDING_SUBSCRIBE_MID:
+        return          # stale SUBACK from a previous connection
+    _PENDING_SUBSCRIBE_MID = None
+    codes = tuple(granted_qos or ())
+    # MQTT failure code 0x80: the broker refused the subscription.
+    if not codes or any(int(code) & 0x80 for code in codes):
+        _subscription_refused(client, f"SUBACK {list(codes)}")
+        return
+    _on_subscribed(client)
+
+
+def on_disconnect(client, userdata, rc):
+    """paho reports a lost broker connection.
+
+    The availability poller only runs every 60s, so without this the panel's
+    runtime status could keep claiming mqtt_online/subscription_ok for up to
+    a minute after the broker went away. LAST_AVAILABILITY is left alone: it
+    is what _on_subscribed() re-announces after paho's automatic reconnect.
+    """
+    write_runtime_status(availability="offline", subscription_ok=False,
+                         device_online=probe_printer_device())
+    if rc != 0:
+        print(f"Disconnected from MQTT broker (rc={rc}); reconnecting")
+
+
+def _subscription_refused(client, detail):
+    """Report a refused/denied command subscription and stay offline."""
+    global SUBSCRIPTION_REFUSED, LAST_AVAILABILITY
+    SUBSCRIPTION_REFUSED = True
+    LAST_AVAILABILITY = "offline"
+    print(f"ERROR: the broker refused the subscription to {topic}: {detail}. "
+          "Printing is disabled until the broker ACL allows it; retrying "
+          f"every {SUBSCRIBE_RETRY_INTERVAL:g}s. See "
+          "docs/mqtt-broker-acls.md.")
+    try:
+        client.publish(availability_topic, "offline", qos=1, retain=True)
+    except Exception as e:
+        print(f"Could not publish offline state: {e}")
+    write_runtime_status(availability="offline", subscription_ok=False,
+                         device_online=probe_printer_device())
+    _start_subscription_retry(client)
+
+
+def _client_is_connected(client):
+    """paho's connection state; fakes without is_connected() count as up."""
+    is_connected = getattr(client, "is_connected", None)
+    if not callable(is_connected):
+        return True
+    try:
+        return bool(is_connected())
+    except Exception:
+        return False
+
+
+def _subscription_retry(client):
+    """One resubscribe attempt for a refused command topic.
+
+    True means paho accepted the SUBSCRIBE; on_subscribe() handles the SUBACK
+    and clears SUBSCRIPTION_REFUSED when the broker grants it.
+    """
+    global _PENDING_SUBSCRIBE_MID
+    if _PENDING_SUBSCRIBE_MID is not None:
+        return False            # an earlier SUBSCRIBE is still awaiting SUBACK
+    if not _client_is_connected(client):
+        return False            # on_connect() resubscribes after a reconnect
+    try:
+        result, mid = client.subscribe(topic, qos=1)
+    except Exception as e:
+        print(f"Could not retry the subscription to {topic}: {e}")
+        return False
+    if result != MQTT_ERR_SUCCESS:
+        return False
+    _PENDING_SUBSCRIBE_MID = mid
+    return True
+
+
+def _start_subscription_retry(client, interval=None):
+    """Retry a refused command subscription while the connection stays up.
+
+    A reconnect already calls on_connect(), which subscribes again, so this
+    only covers the connected-but-denied case. It stops on the first grant,
+    or when the connection drops (on_connect resubscribes on reconnect).
+    """
+    global SUBSCRIPTION_RETRY_THREAD
+    if (SUBSCRIPTION_RETRY_THREAD is not None
+            and SUBSCRIPTION_RETRY_THREAD.is_alive()):
+        return SUBSCRIPTION_RETRY_THREAD
+    interval = SUBSCRIBE_RETRY_INTERVAL if interval is None else interval
+
+    def _loop():
+        while not SHUTDOWN.wait(interval):
+            if not SUBSCRIPTION_REFUSED:
+                return
+            if not _client_is_connected(client):
+                return
+            _subscription_retry(client)
+
+    thread = threading.Thread(target=_loop, name="subscription-retry",
+                              daemon=True)
+    thread.start()
+    SUBSCRIPTION_RETRY_THREAD = thread
+    return thread
+
+
+def _on_subscribed(client):
+    """Per-connect work that is only safe once the subscription is granted."""
+    global AVAILABILITY_THREAD, SUBSCRIPTION_REFUSED, ANNOUNCED
+    global LAST_AVAILABILITY
+    SUBSCRIPTION_REFUSED = False
+    # Recompute instead of re-announcing LAST_AVAILABILITY: that global still
+    # says "offline" from a refused subscription (or a broker outage), and the
+    # subscription was just granted, so republishing it would leave a stale
+    # retained "offline" until the next 60s poll.
+    status = current_availability(client)
+    LAST_AVAILABILITY = status
+    write_runtime_status(availability=status, subscription_ok=True,
+                         device_online=probe_printer_device())
+    print("Connected to MQTT broker!")
+    # Retained discovery configs: published on every connect so a broker
+    # that lost them (or a renamed topic) still ends up with the right
+    # entities in Home Assistant.
+    if HA_DISCOVERY:
+        for config_topic, config in discovery_messages():
+            client.publish(config_topic, json.dumps(config), qos=1,
+                           retain=True)
+    # Overwrite a retained "offline" (our will, or the broker's after a
+    # drop) now rather than at the next 60s poll.
+    with _AVAIL_LOCK:
+        if not SHUTDOWN.is_set():
+            client.publish(availability_topic, LAST_AVAILABILITY,
+                           qos=1, retain=True)
+    # Make the retained counters exist (0) so HA sensors resolve at once;
+    # force past the coalescing window so a reconnect always republishes.
+    worker = get_worker()
+    publish_counters(worker.dropped, worker.failed, force=True)
+    flush_last_error()
+    # Start publishing availability - ONCE. paho calls on_connect again
+    # on every auto-reconnect; spawning the thread here would accumulate
+    # duplicate 60s pollers per outage (and multiply device openers).
+    if AVAILABILITY_THREAD is None or not AVAILABILITY_THREAD.is_alive():
+        AVAILABILITY_THREAD = publish_availability(client)
+    # The boot receipt must not claim success for a refused broker login or
+    # a denied subscription, and it is once per process, not per connect.
+    if not ANNOUNCED:
+        ANNOUNCED = True
+        announce_online()
+
+
+
+INTAKE_LOG_INTERVAL = 1.0   # seconds between per-message intake log lines
+_INTAKE_LOG_LOCK = threading.Lock()
+_INTAKE_LOG_STATE = {"next": 0.0, "suppressed": 0}
+
+
+def log_intake(message):
+    """Print at most one per-message intake line per interval.
+
+    on_message runs on paho's network thread, so an unauthenticated flood of
+    malformed, oversized, retained or rate-limited messages would otherwise
+    write one line each and let the container's stdout grow without bound.
+    The first line in a window is printed; later ones are counted and folded
+    into the next printed line.
+    """
+    now = time.monotonic()
+    with _INTAKE_LOG_LOCK:
+        state = _INTAKE_LOG_STATE
+        if now < state["next"]:
+            state["suppressed"] += 1
+            return
+        suppressed, state["suppressed"] = state["suppressed"], 0
+        state["next"] = now + INTAKE_LOG_INTERVAL
+    if suppressed:
+        print(f"{message} ({suppressed} more suppressed)")
+    else:
+        print(message)
+
+
+def reset_intake_log():
+    """Clear the intake log throttle (tests start each case at line one)."""
+    with _INTAKE_LOG_LOCK:
+        _INTAKE_LOG_STATE["next"] = 0.0
+        _INTAKE_LOG_STATE["suppressed"] = 0
 
 
 class PrintWorker:
@@ -880,8 +1286,9 @@ class PrintWorker:
             with self._lock:
                 self.dropped += 1
                 total = self.dropped
-            print(f"WARNING: more than {self._max_per_minute} jobs in a minute; "
-                  f"dropped newest message ({total} dropped since start)")
+            log_intake(f"WARNING: more than {self._max_per_minute} jobs in a "
+                       f"minute; dropped newest message "
+                       f"({total} dropped since start)")
             self._report("dropped", label, "rate limit")
             return False
         try:
@@ -894,8 +1301,9 @@ class PrintWorker:
             with self._lock:
                 self.dropped += 1
                 total = self.dropped
-            print(f"WARNING: print queue full ({self._queue.maxsize} waiting); "
-                  f"dropped newest message ({total} dropped since start)")
+            log_intake(f"WARNING: print queue full "
+                       f"({self._queue.maxsize} waiting); dropped newest "
+                       f"message ({total} dropped since start)")
             self._report("dropped", label, "")
             return False
 
@@ -1030,18 +1438,17 @@ def on_message(client, userdata, msg):
     # 0/1, so this must be a truth test: `is True` would let a retained
     # command reprint on every reconnect/restart.
     if getattr(msg, "retain", False):
-        print(f"Ignoring retained message on topic {msg.topic}")
+        log_intake(f"Ignoring retained message on topic {msg.topic}")
         return
     payload_bytes = getattr(msg, "payload", b"") or b""
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         # Reject before decode/json.loads and before any topic/text derived
         # from the payload is published; only the generic counters report it.
         get_worker().reject("", f"payload exceeds {MAX_PAYLOAD_BYTES} bytes")
-        print(f"Ignoring {len(payload_bytes)}-byte message on topic "
-              f"{msg.topic} (limit {MAX_PAYLOAD_BYTES})")
+        log_intake(f"Ignoring {len(payload_bytes)}-byte message on topic "
+                   f"{msg.topic} (limit {MAX_PAYLOAD_BYTES})")
         return
     payload_text = payload_bytes.decode(errors="ignore")
-    print(f"Received message on topic {msg.topic}")
     try:
         payload = json.loads(payload_text)
         if not isinstance(payload, dict):
@@ -1055,14 +1462,15 @@ def on_message(client, userdata, msg):
 
         if not printer_name:
             get_worker().reject(title, "missing printer_name")
-            print("Error handling message: Missing 'printer_name' in payload")
+            log_intake("Error handling message: Missing 'printer_name' in "
+                       "payload")
             return
 
         # Cap intake: page height and gs raster memory scale with the
         # message; a 64KB message already means a several-meter receipt.
         if len(message) > MAX_MESSAGE_CHARS:
             message = message[:MAX_MESSAGE_CHARS]
-            print(f"Message truncated to {MAX_MESSAGE_CHARS} chars")
+            log_intake(f"Message truncated to {MAX_MESSAGE_CHARS} chars")
 
         # PDF -> pbmraw raster -> ESC/POS -> printer device (direct write;
         # EBUSY retries while the paper poll holds the device). Runs on the
@@ -1070,13 +1478,16 @@ def on_message(client, userdata, msg):
         # looked up at run time.
         job = lambda: print_job(title, message)
         job.label = title   # only echoed (capped) in drop/failure reports
-        get_worker().submit(job, label=title)
+        if get_worker().submit(job, label=title):
+            # Log acceptance, not arrival: a refused message already has its
+            # throttled drop/reject line, and a flood must not log per message.
+            log_intake(f"Received message on topic {msg.topic}")
 
     except json.JSONDecodeError as e:
-        print(f"Error decoding JSON: {e}")
+        log_intake(f"Error decoding JSON: {e}")
         get_worker().reject("", "message is not valid JSON")
     except Exception as e:
-        print(f"Error handling message: {e}")
+        log_intake(f"Error handling message: {e}")
         get_worker().reject("", "message is not a JSON object")
 
 
@@ -1159,11 +1570,30 @@ def generate_pdf(title, message, pdf_path, profile=None):
     if len(lines) > max_lines:
         lines = lines[:max_lines]
 
+    # The page must never be taller than the raster. With -dFIXEDMEDIA and
+    # an oversized page, ghostscript anchors the receipt at the BOTTOM and
+    # clips the TOP: the title and first message lines disappear. Keep those
+    # and drop message lines that would not fit above the bottom margin.
+    # The -4 leaves room for the +4 safety lines pdf_to_escpos adds.
+    raster_max_height = max(0, RASTER_HEIGHT_PX - 4) * 72 / RASTER_DPI_Y
+
     # Calculate the required height for the content
     calculated_height = margin + (len(lines) + 2) * line_height  # Extra lines for title and footer
 
     # Ensure the page height is always greater than the width for portrait orientation
     page_height = max(calculated_height, page_width + 1)
+    if page_height > raster_max_height:
+        page_height = raster_max_height
+        # Title, divider, first message line and the bottom divider take
+        # 3 line heights; the rest is message text.
+        fit_lines = max(
+            0, int((page_height - 2 * margin) // line_height) - 3)
+        if len(lines) > fit_lines:
+            dropped = len(lines) - fit_lines
+            lines = lines[:fit_lines]
+            print(f"Receipt is too long for RASTER_HEIGHT_PX="
+                  f"{RASTER_HEIGHT_PX}; dropping the last {dropped} message "
+                  f"line(s) from the bottom")
 
     c = canvas.Canvas(pdf_path, pagesize=(page_width, page_height))
 
@@ -1222,8 +1652,13 @@ def pdf_to_escpos(pdf_path, settings, page_height_pt=None, profile=None,
     if page_height_pt is not None:
         height_px = (int(page_height_pt) * RASTER_DPI_Y) // 72 + 4
         if height_px > RASTER_HEIGHT_PX:
+            # ghostscript pins the raster to the bottom of the page, so an
+            # oversized page loses its top (title and first lines), not its
+            # bottom. generate_pdf sizes pages to fit; this is a backstop
+            # for direct callers (scripts, tests).
             print(f"Receipt raster needs {height_px} lines; capped to "
-                  f"RASTER_HEIGHT_PX={RASTER_HEIGHT_PX}, lower text is cut")
+                  f"RASTER_HEIGHT_PX={RASTER_HEIGHT_PX}, top of the receipt "
+                  f"is cut")
             height_px = RASTER_HEIGHT_PX
     try:
         gs = subprocess.run(
@@ -1248,17 +1683,42 @@ def pdf_to_escpos(pdf_path, settings, page_height_pt=None, profile=None,
     return out
 
 
+DEVICE_WRITE_TIMEOUT = 30    # seconds a stalled device may block one job
+DEVICE_WRITE_POLL = 0.5      # select() slice while waiting for writability
+
+
 def _write_device(path, data):
     """Write data to a character device or regular file, all of it.
 
-    O_SYNC so bytes hit the printer before we report success. Errors,
-    EBUSY included, propagate as OSError; send_raw_to_printer retries EBUSY.
+    O_NONBLOCK plus select() means a printer that stops draining its buffer
+    (flow control deasserted, power-cycled after open, usblp stuck) cannot
+    block the only print worker forever: the write fails with ETIMEDOUT
+    after DEVICE_WRITE_TIMEOUT and the next job can try again. O_SYNC so
+    bytes hit the printer before we report success. Errors, EBUSY included,
+    propagate as OSError; send_raw_to_printer retries EBUSY.
     """
-    fd = os.open(path, os.O_WRONLY | os.O_SYNC)
+    fd = os.open(path, os.O_WRONLY | os.O_SYNC | os.O_NONBLOCK)
+    deadline = time.monotonic() + DEVICE_WRITE_TIMEOUT
     try:
         written = 0
         while written < len(data):
-            n = os.write(fd, data[written:])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OSError(
+                    errno.ETIMEDOUT,
+                    f"device did not accept data within "
+                    f"{DEVICE_WRITE_TIMEOUT:g}s")
+            try:
+                _, ready, _ = select.select(
+                    [], [fd], [], min(remaining, DEVICE_WRITE_POLL))
+            except InterruptedError:
+                continue
+            if not ready:
+                continue
+            try:
+                n = os.write(fd, data[written:])
+            except BlockingIOError:
+                continue     # buffer full; select() again until the deadline
             if n <= 0:
                 raise OSError(errno.EIO, "device accepted 0 bytes")
             written += n
@@ -1287,23 +1747,25 @@ def write_device_retrying(path, data):
     raise last_err
 
 
-def send_raw_to_printer(escpos_bytes):
+def send_raw_to_printer(escpos_bytes, device=None):
     """Deliver a pre-rendered ESC/POS bytestring to the printer.
 
-    Writes directly to the printer character device (PRINTER_DEVICE).
-    CUPS is out of the data path: its file: backend refuses raw queues (a
-    PPD is required), so such jobs complete with zero bytes. A direct write
-    delivers the bytes or raises.
+    Writes directly to the printer character device (PRINTER_DEVICE, or the
+    `device` captured with the job's other snapshots). CUPS is out of the
+    data path: its file: backend refuses raw queues (a PPD is required), so
+    such jobs complete with zero bytes. A direct write delivers the bytes or
+    raises.
 
     EBUSY is retried, not fatal: the 60s paper poll holds the device for
     up to a second (usblp allows a single opener), and falling through
     from there to lp would be the old silent-loss black hole again.
     Enodev/EIO are reported loudly and left failing - no fake success.
     """
-    if not printer_device:
+    device = printer_device if device is None else device
+    if not device:
         raise RuntimeError("PRINTER_DEVICE is not set; no printer to write to")
-    n = write_device_retrying(printer_device, escpos_bytes)
-    print(f"Wrote {n} ESC/POS bytes to {printer_device}.")
+    n = write_device_retrying(device, escpos_bytes)
+    print(f"Wrote {n} ESC/POS bytes to {device}.")
 
 
 def print_job(title, message):
@@ -1317,6 +1779,7 @@ def print_job(title, message):
     profile = escpos.current_paper_profile()
     width_px = _raster_width(profile)
     settings = escpos.EscposSettings.from_env(settings_store.runtime_env())
+    device = printer_device
 
     fd, pdf_path = tempfile.mkstemp(prefix="print_job_", suffix=".pdf")
     os.close(fd)
@@ -1330,7 +1793,7 @@ def print_job(title, message):
         except OSError:
             pass
 
-    send_raw_to_printer(escpos_bytes)
+    send_raw_to_printer(escpos_bytes, device)
     print(f"Printed {len(escpos_bytes)} ESC/POS bytes.")
 
 
@@ -1349,9 +1812,10 @@ def online_receipt_message():
 def announce_online(worker=None):
     """Log the online state and queue the boot receipt when enabled.
 
-    Called once per process, after the first successful broker connect. The
-    receipt goes through the normal print worker, so a missing printer only
-    reports a failed job instead of keeping the handler from going online.
+    Called once per process, after the first broker connection whose command
+    subscription was granted. The receipt goes through the normal print
+    worker, so a missing printer only reports a failed job instead of keeping
+    the handler from going online.
     """
     print(f"ReceiptMQTT online: printer {printer_device or 'not set'}, "
           f"broker {broker}:{broker_port}, topic {topic}")
@@ -1380,10 +1844,12 @@ if __name__ == "__main__":
     _CLIENT = client
 
     client.on_connect = on_connect
+    client.on_subscribe = on_subscribe
+    client.on_disconnect = on_disconnect
     client.on_message = on_message
 
     # docker stop -> SIGTERM -> graceful_shutdown() on a helper thread ->
-    # loop_forever() returns and the cleanup below runs.
+    # SHUTDOWN_DONE, which the loop below waits on before stopping paho.
     install_term_handler(client)
 
     # Panel changes are picked up from the settings file: paper width and
@@ -1392,13 +1858,18 @@ if __name__ == "__main__":
     start_settings_watcher(client, reload_event)
 
     try:
-        announced = False
         while True:
             if reload_event.is_set():
                 reload_event.clear()
-                apply_connection_settings(client)
+                try:
+                    apply_connection_settings(client)
+                except Exception as e:
+                    # Same as the prepare lambda below: a reload must not
+                    # exit the handler (it did when a second tls_set() raised).
+                    print(f"Could not apply the new connection settings yet: {e}")
                 print("Reconnecting with the settings from the control panel...")
             if SHUTDOWN.is_set():
+                SHUTDOWN_DONE.wait(SHUTDOWN_WAIT)
                 break
             # current_broker() re-reads host and port before every attempt,
             # and apply_connection_settings() re-applies login/TLS/will, so a
@@ -1410,22 +1881,54 @@ if __name__ == "__main__":
                     prepare=lambda: apply_connection_settings(client)):
                 if reload_event.is_set():
                     continue   # settings changed mid-wait: re-read and redial
+                SHUTDOWN_DONE.wait(SHUTDOWN_WAIT)
                 break          # shutdown
-            if not announced:
-                announced = True
-                announce_online()
-            try:
-                client.loop_forever()
-            except Exception as e:
-                if not reload_event.is_set():
-                    raise
-                # paho can raise when disconnect() lands while its reader is
-                # between select() and recv(). The next iteration opens a
-                # fresh socket, so treat it as the end of this connection.
-                print(f"MQTT loop stopped for the settings change ({e}).")
-            if not reload_event.is_set():
-                # Not a settings change: the shutdown path disconnected us.
+            if SHUTDOWN.is_set() or reload_event.is_set():
+                # A stop or settings change that landed while connect() was
+                # in flight: do not enter the network loop only to tear it
+                # down again.
+                if SHUTDOWN.is_set():
+                    SHUTDOWN_DONE.wait(SHUTDOWN_WAIT)
+                try:
+                    client.disconnect()
+                except Exception as e:
+                    print(f"Could not disconnect after a late stop: {e}")
+                if reload_event.is_set():
+                    continue
                 break
+            # paho's network thread drives the session. The worker,
+            # availability and panel threads publish too, and publishing
+            # while loop_forever() runs on this thread is not supported, so
+            # the main thread only waits here while loop_start()'s thread
+            # does the network I/O.
+            client.loop_start()
+            try:
+                while not SHUTDOWN.is_set() and not reload_event.is_set():
+                    network_thread = getattr(client, "_thread", None)
+                    if (network_thread is not None
+                            and not network_thread.is_alive()):
+                        break       # the network loop stopped on its own
+                    SHUTDOWN.wait(RECONNECT_POLL)
+            finally:
+                # loop_stop() joins the network thread, so make sure the
+                # connection is closed first or the join can wait forever.
+                if SHUTDOWN.is_set():
+                    SHUTDOWN_DONE.wait(SHUTDOWN_WAIT)
+                if reload_event.is_set() or SHUTDOWN.is_set():
+                    try:
+                        client.disconnect()
+                    except Exception as e:
+                        print(f"Could not disconnect before stopping the "
+                              f"MQTT loop: {e}")
+                try:
+                    client.loop_stop()
+                except Exception as e:
+                    print(f"Could not stop the MQTT loop cleanly: {e}")
+            if SHUTDOWN.is_set():
+                break
+            # Otherwise a settings change or a dead network loop: redial
+            # (the next iteration re-applies the settings first).
+            continue
     except Exception as e:
         print(f"Failed to start MQTT handler: {e}")
         raise SystemExit(1)
