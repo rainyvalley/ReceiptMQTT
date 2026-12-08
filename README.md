@@ -1,65 +1,66 @@
 # PrintMQTTify (ZJ-58 / ZJ-80 / POS58 / MJ-5890G edition)
 
-PrintMQTTify prints MQTT messages on a USB thermal receipt printer. It runs in Docker. Send it a message from Home Assistant, Node-RED or any MQTT client, and a receipt comes out.
+PrintMQTTify prints MQTT messages on a USB thermal receipt printer. It runs in Docker. Send it a JSON message from Home Assistant, Node-RED or any MQTT client, and a receipt comes out.
 
-It works with Zijiang **ZJ-58**, the widely sold **POS58**, the **MJ-5890G**, and clones that speak ESC/POS. It prints on **48 mm** wide paper by default. For other paper widths, see [Paper width](#paper-width). A typical use is a Home Assistant shopping list, reminder or alert.
+It also publishes the printer's paper state, availability and failed jobs to MQTT, creates the matching Home Assistant entities through MQTT discovery, and has a small web control panel on port 8080 with a status check, test buttons and a settings form.
 
-**Tested printers:** Zijiang ZJ-58 / POS58, and the MJ-5890G. **Tested paper widths:** 48 mm and 58 mm.
+## Supported hardware
 
-It is built to work with any USB printer that Linux exposes as a `/dev/usb/lpN` device (`lp0`, `lp1`, ...; the kernel `usblp` driver creates these). The receipt width and height are adjustable, so you can fit the roll and the length of receipt your printer takes: see [Paper width](#paper-width) and [Long receipts](#long-receipts).
+- Any ESC/POS USB printer that Linux exposes as `/dev/usb/lpN` (the kernel `usblp` driver).
+- Tested printers: Zijiang ZJ-58 / POS58 and MJ-5890G.
+- Paper widths: 48 mm (default), 58 mm and 80 mm. 48 mm and 58 mm are tested on real printers; 80 mm is not.
+- Image architectures: `linux/amd64`, `linux/arm64`, `linux/arm/v6`, `linux/arm/v7`.
 
-## What you get
+Limits:
 
-- A listener on one MQTT topic (default `printer/commands`). Each JSON message prints one receipt.
-- Paper and paper-low state, and printer availability, published to MQTT for Home Assistant.
-- A list of dropped and failed jobs, published to MQTT.
-- A small web control panel on port 8080 (always on) with a status check, a **Send Test Print** button, a **Send Test Message** button and a settings form.
-- Home Assistant MQTT discovery: the printer and its sensors appear on their own.
+- About 10 lines of message text fit on one receipt by default. Longer messages lose lines from the bottom. See [Long receipts](#long-receipts).
+- The paper sensors need a printer that can answer back (bidirectional). On a send-only printer, printing works and the sensors stay empty.
 
-What it does not do yet:
+---
 
-- **Proof that 80 mm works.** 80 mm paper is supported by one setting, but only 48 mm and 58 mm have been tested on real printers.
-- **Long receipts.** About **10 lines** of message text fit on one receipt. A longer message is dropped from the bottom, line by line, and a warning is logged; the title and first lines always print. See [Long receipts](#long-receipts).
-- **Printers that only receive.** The paper sensors need a printer that can answer back. If yours cannot, printing still works and the sensors stay empty.
+## Requirements
+
+- Docker with the Compose plugin.
+- An MQTT broker, for example Mosquitto.
+- A USB thermal printer plugged into the Docker host.
 
 ---
 
 ## Install
 
-You need Docker and an MQTT broker (for example Mosquitto). The image is published for 64-bit x86 (`linux/amd64`), 64-bit ARM (`linux/arm64`), 32-bit ARMv6 (`linux/arm/v6`) and 32-bit ARMv7 (`linux/arm/v7`), all from one Alpine base image. Find your printer's device with `lsusb` and `dmesg | grep usb`. It is usually `/dev/usb/lp0` or `/dev/usb/lp1`. If you have two USB printers, the numbers can swap after a reboot. See [`docs/hardware-notes.md`](./docs/hardware-notes.md).
+**1. Find the printer's device.**
 
-**1. Get the files.**
+```bash
+ls /dev/usb/
+```
+
+It is usually `/dev/usb/lp0` or `/dev/usb/lp1`. If you have more than one USB printer, see [`docs/hardware-notes.md`](./docs/hardware-notes.md) to tell them apart.
+
+**2. Get the files.**
 
 ```bash
 git clone https://github.com/rainyvalley/ReceiptMQTT.git
 cd ReceiptMQTT
 ```
 
-**2. Pick an image.**
-
-- **Prebuilt (recommended).** `docker-compose.yml` already points at `ghcr.io/rainyvalley/receiptmqtt:latest`. Compose pulls the right architecture for your host on the first start. Other tags: `beta` (test builds) and `sha-<commit>`.
-- **Build it yourself.** Run `docker build -f dockerfile -t ghcr.io/rainyvalley/receiptmqtt:local .` in the repo, then put `IMAGE_TAG=local` in your `.env` so Compose uses that local image. The build works on every supported architecture; on a 32-bit single-board computer it takes a while.
-
-**3. Create `.env`** next to `docker-compose.yml`. **`MQTT_PASSWORD` and `ADMIN_PASS` are required.** Compose will not start without them.
+**3. Create `.env`** next to `docker-compose.yml`. `MQTT_PASSWORD` and `ADMIN_PASS` are required; Compose will not start without them. Put comments on their own lines.
 
 ```bash
-MQTT_BROKER=192.0.2.10          # your broker's address
-MQTT_USERNAME=your-username
-MQTT_PASSWORD=your-password
-ADMIN_PASS=your-panel-password  # password for the web panel
-PRINTER_DEVICE=/dev/usb/lp0     # your printer (default /dev/usb/lp1)
-# WEB_PUBLISH_BIND=127.0.0.1    # recommended: panel on this machine only
+# Address of your MQTT broker
+MQTT_BROKER=<mqtt-broker>
+MQTT_USERNAME=<broker-username>
+MQTT_PASSWORD=<broker-password>
+# Password for the web panel (user name defaults to admin)
+ADMIN_PASS=<panel-password>
+# Your printer's device
+PRINTER_DEVICE=/dev/usb/lp0
+# Optional: publish the panel on this machine only
+# WEB_PUBLISH_BIND=127.0.0.1
 ```
 
-Every other setting is in [Settings](#settings).
+All other settings are listed in [Configuration](#configuration).
 
-On a board with 512 MB of RAM or less, give the container a lower ceiling than the default 512 MB, so the host's OOM killer does not have to choose between the container and the rest of the system:
-
-```bash
-MEM_LIMIT=384m                   # in .env
-```
-
-**4. Give the container the printer.** Create `docker-compose.override.yml` next to `docker-compose.yml`. The path must be the same as `PRINTER_DEVICE`.
+**4. Give the container the printer.** Create `docker-compose.override.yml` next to `docker-compose.yml`. Use the same path as `PRINTER_DEVICE`:
 
 ```yaml
 services:
@@ -68,7 +69,7 @@ services:
       - "/dev/usb/lp0:/dev/usb/lp0"
 ```
 
-Map the `/dev/usb/lpN` file, never a `/dev/bus/usb/...` path. Those numbers change when you replug the printer.
+Map the `/dev/usb/lpN` file. Do not map a `/dev/bus/usb/...` path.
 
 **5. Start it.**
 
@@ -76,429 +77,254 @@ Map the `/dev/usb/lpN` file, never a `/dev/bus/usb/...` path. Those numbers chan
 docker compose up -d
 ```
 
-**6. Print something.**
+Compose pulls `ghcr.io/rainyvalley/receiptmqtt:latest` for your architecture.
+
+**6. Print a test receipt.**
 
 ```bash
-mosquitto_pub -h <broker> -u <user> -P <pass> -t printer/commands \
+mosquitto_pub -h <mqtt-broker> -u <broker-username> -P <broker-password> \
+  -t printer/commands \
   -m '{"printer_name": "ReceiptPrinter", "title": "Test", "message": "Hello, World!"}'
 ```
 
-Nothing came out? Run `docker logs printmqttify_container` and read [If something looks wrong](#if-something-looks-wrong).
+Or open `http://<host-ip>:8080`, log in with `admin` and your `ADMIN_PASS`, and press **Send Test Print**.
 
-You can also open `http://<host>:8080`, log in with `ADMIN_USER` (default `admin`) and `ADMIN_PASS`, and press **Send Test Print**. That prints a test pattern without MQTT.
+Nothing came out? Run `docker logs printmqttify_container` and see [Troubleshooting](#troubleshooting).
+
+### Build the image yourself
+
+```bash
+docker build -f dockerfile -t ghcr.io/rainyvalley/receiptmqtt:local .
+```
+
+Then add `IMAGE_TAG=local` to `.env` and run `docker compose up -d`.
 
 ### Without Compose
 
 ```bash
 docker run --name printmqttify_container -d \
   -p 127.0.0.1:8080:8080 \
+  -v printmqttify_data:/app/data \
   --device=/dev/usb/lp0:/dev/usb/lp0 \
   --cap-drop ALL \
   --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
-  --cap-add SETUID --cap-add SETGID --cap-add KILL --cap-add NET_BIND_SERVICE \
+  --cap-add SETUID --cap-add SETGID --cap-add KILL \
   --security-opt no-new-privileges:true \
+  --restart unless-stopped \
   --env-file .env \
   ghcr.io/rainyvalley/receiptmqtt:latest
 ```
 
-Put the settings in `.env` as above, not on the command line. Plain `docker run` uses the program's own defaults for feeding and cutting (see `FEED_DIST` and `CUTTING` below), which differ from Compose.
+`docker run --env-file` does not strip comments at the end of a line, so keep comments on their own lines. With plain `docker run`, the defaults for `FEED_DIST` and `CUTTING` differ from Compose (see the table below).
 
 ---
 
-## Settings
+## Configuration
 
-Set these in `.env`. Compose passes them on. A setting that is missing or empty uses its default.
+Set these in `.env` and run `docker compose up -d` again. An unset or empty setting uses its default. A number that is invalid or too small is ignored, the default is used, and the log says so.
 
-Paper width, the extra feed length, the printer device, the broker login and the MQTT topic prefix can also be changed from the web panel, without restarting, when they are not set in the environment. Environment variables always win: a variable set in `.env` or Compose is shown read-only in the panel. Compose fills in `PAPER_WIDTH_MM`, `PRINTER_DEVICE`, `MQTT_BROKER`, `MQTT_USERNAME` and `MQTT_PASSWORD` even when `.env` leaves them out, so under Compose those five are read-only; set them in `.env`. See [Settings in the panel](#settings-in-the-panel).
+### Broker
 
-**Broker**
-
-| Variable | Default | Meaning |
+| Setting | Default | What it does |
 |---|---|---|
-| `MQTT_BROKER` | `your-broker-ip` with Compose, `localhost` with plain `docker run` | Broker address. The Compose value is a placeholder: set it, or the container retries forever and never connects. |
-| `MQTT_PORT` | `1883` | Broker port. 8883 is usual for TLS. A bad value falls back to 1883. |
-| `MQTT_USERNAME`, `MQTT_PASSWORD` | placeholder, required | Broker login. Compose requires `MQTT_PASSWORD`; a plain `docker run` starts without a login and logs a warning. |
-| `MQTT_TLS` | off | `1` turns on TLS to the broker, using the system CA list. |
+| `MQTT_BROKER` | placeholder with Compose, `localhost` with `docker run` | Broker address. Required in practice. |
+| `MQTT_PORT` | `1883` | Broker port. Usually `8883` for TLS. |
+| `MQTT_USERNAME` | placeholder with Compose, empty with `docker run` | Broker user name. |
+| `MQTT_PASSWORD` | required with Compose | Broker password. |
+| `MQTT_TLS` | off | `1` connects to the broker over TLS, using the system CA list. |
 | `MQTT_TLS_CA` | system CAs | Path inside the container to a CA file, for a private CA. Mount it read-only. |
-| `MQTT_TLS_INSECURE` | off | Skip the broker name check. Lab use only. A warning is logged. |
-| `MQTT_TOPIC_PREFIX` | `printer` | One setting for every topic: it builds `<prefix>/commands`, `<prefix>/availability`, `<prefix>/paper`, `<prefix>/paper_low`, `<prefix>/last_error`, `<prefix>/dropped_total` and `<prefix>/failed_total`. Change it per printer when two share a broker, see [Two printers on two systems](#two-printers-on-two-systems). |
+| `MQTT_TLS_INSECURE` | off | `1` skips the broker host name check. Testing only. |
+| `MQTT_TOPIC_PREFIX` | `printer` | Builds every topic: `<prefix>/commands`, `/availability`, `/paper`, `/paper_low`, `/last_error`, `/dropped_total`, `/failed_total`. |
 | `MQTT_TOPIC` | `<prefix>/commands` | Topic that print jobs arrive on. Overrides the prefix for this topic only. |
-| `MQTT_AVAILABILITY_TOPIC` | `<prefix>/availability` | Online/offline topic. Overrides the prefix for this topic only. |
-| `MQTT_PAPER_TOPIC`, `MQTT_PAPER_LOW_TOPIC` | `<prefix>/paper`, `<prefix>/paper_low` | Paper sensor topics. Override the prefix for these topics only. |
-| `MQTT_LAST_ERROR_TOPIC`, `MQTT_DROPPED_TOTAL_TOPIC`, `MQTT_FAILED_TOTAL_TOPIC` | `<prefix>/last_error`, `<prefix>/dropped_total`, `<prefix>/failed_total` | Topics for [dropped and failed jobs](#dropped-and-failed-jobs). Override the prefix for these topics only. |
+| `MQTT_AVAILABILITY_TOPIC` | `<prefix>/availability` | `online` / `offline` topic. |
+| `MQTT_PAPER_TOPIC` | `<prefix>/paper` | Paper present topic. |
+| `MQTT_PAPER_LOW_TOPIC` | `<prefix>/paper_low` | Paper near-end topic. |
+| `MQTT_LAST_ERROR_TOPIC` | `<prefix>/last_error` | Last dropped or failed job. |
+| `MQTT_DROPPED_TOTAL_TOPIC` | `<prefix>/dropped_total` | Count of dropped jobs. |
+| `MQTT_FAILED_TOTAL_TOPIC` | `<prefix>/failed_total` | Count of failed jobs. |
 
-Most installs only set `MQTT_TOPIC_PREFIX`. The single-topic variables are there for a broker that needs an unusual layout; leave them empty otherwise.
+Most installs only set `MQTT_TOPIC_PREFIX`. Leave the single-topic settings empty unless your broker needs a different layout.
 
-**Printer and paper**
+### Printer and paper
 
-| Variable | Default | Meaning |
+| Setting | Default | What it does |
 |---|---|---|
-| `PRINTER_DEVICE` | `/dev/usb/lp1` | The printer's device file. `PAPER_DEVICE` is accepted as an alias when `PRINTER_DEVICE` is not set. A value saved from the panel must be an existing character device; a regular file is accepted only under `/tmp`, which is how the smoke test runs without hardware. A value set here or in `.env` is used as given. |
-| `PRINTER_NAME` | `ReceiptPrinter` | Name the panel puts in its test message. It is also the default Home Assistant device name (`HA_DEVICE_NAME` overrides that). It does not name a queue: the image has no print server. |
-| `BOOT_RECEIPT` | `1` | Print a short "online" receipt after the first broker connection whose command subscription was granted, so a boot is confirmed on paper. `0` turns the paper receipt off; the log still says the server is online. |
-| `FEED_DIST` | `0` with Compose, `2` with plain `docker run` | How many extra paper feeds after each receipt. Each is about 3 mm. |
-| `CUTTING` | `0` with Compose, `1` with plain `docker run` | `0` no cut. `1` cut after each page. `2` cut at the end of the job. |
-| `BLANK_SPACE` | `1` | `1` does not feed blank space at the end of a receipt. `0` feeds it. |
+| `PRINTER_DEVICE` | `/dev/usb/lp1` | Printer device file inside the container. `PAPER_DEVICE` is accepted as an alias. |
+| `PRINTER_NAME` | `ReceiptPrinter` | Name used in the panel's test message and as the default Home Assistant device name. |
+| `BOOT_RECEIPT` | `1` | Print a short "online" receipt after the first broker connection. `0` turns it off. |
+| `PAPER_WIDTH_MM` | `48` | Paper width: `48`, `58` or `80`. See [Paper width](#paper-width). |
+| `FEED_DIST` | `0` with Compose, `2` with `docker run` | Extra paper feeds after each receipt, about 3 mm each. |
+| `EXTRA_FEED_MM` | `0` | Extra paper to feed after each page, in millimetres, before the cut. |
+| `CUTTING` | `0` with Compose, `1` with `docker run` | `0` no cut. `1` cut after each page. `2` cut at the end of the job. |
+| `BLANK_SPACE` | `1` | `1` skips blank space at the end of a receipt. `0` feeds it. |
 | `CASH_DRAWER1`, `CASH_DRAWER2` | `0` | `0` off. `1` open the drawer before printing. `2` open it after. |
-| `PAPER_WIDTH_MM` | `48` | Paper width: `48`, `58` or `80`. This also picks the print area. See [Paper width](#paper-width). |
-| `EXTRA_FEED_MM` | `0` | Extra paper to feed after each page, in millimetres, before the cut. Use it for a printer that needs a little more clearance. `0` adds nothing. |
-| `RASTER_WIDTH_PX` | empty | Print area in dots. Leave it empty: `PAPER_WIDTH_MM` sets it (384 for 48 and 58 mm paper, 576 for 80 mm). |
-| `RASTER_HEIGHT_PX` | `480` | Longest receipt in dot lines. 480 is about 60 mm. See [Long receipts](#long-receipts). |
+| `RASTER_WIDTH_PX` | empty | Print area in dots. Leave empty; `PAPER_WIDTH_MM` sets it. |
+| `RASTER_HEIGHT_PX` | `480` | Longest receipt in dot lines (480 is about 60 mm). See [Long receipts](#long-receipts). |
 | `RASTER_DPI_X`, `RASTER_DPI_Y` | `203` | Print resolution. |
 
-**Queue and limits**
+### Queue and limits
 
-| Variable | Default | Meaning |
+| Setting | Default | What it does |
 |---|---|---|
-| `PRINT_QUEUE_SIZE` | `16` | Jobs that may wait behind the one printing. When full, the newest message is dropped. |
-| `MAX_JOBS_PER_MINUTE` | `30` | Jobs accepted per minute. The rest are dropped and reported. |
+| `PRINT_QUEUE_SIZE` | `16` | Jobs that may wait behind the one printing. When full, new messages are dropped. |
+| `MAX_JOBS_PER_MINUTE` | `30` | Jobs accepted per minute, from all senders together. The rest are dropped. |
+| `MAX_QUEUED_MESSAGES` | `256` | Outgoing MQTT messages the client buffers while the broker is unreachable. Not passed through by Compose: see the note below. |
 
-A number that is not a whole number, or is too small, is ignored and the default is used. A line in the log says so.
+Messages over 1 MiB are rejected. Also set `message_size_limit 1048576` on the broker; see [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md#bound-the-message-size).
 
-The handler's 1 MiB message check is a backstop, not a memory bound: paho
-buffers the whole MQTT packet before the handler can inspect its payload. On
-Mosquitto, also set [`message_size_limit 1048576`](./docs/mqtt-broker-acls.md#bound-the-message-size)
-in the broker configuration so an oversized publish is dropped before it is
-delivered.
+### Web panel
 
-**Web panel**
-
-| Variable | Default | Meaning |
+| Setting | Default | What it does |
 |---|---|---|
-| `ADMIN_USER`, `ADMIN_PASS` | `admin`, required | Panel login. |
-| `WEB_PUBLISH_BIND` | `0.0.0.0` | Compose only. Host address the panel port is published on. `127.0.0.1` means this machine only. |
-| `WEB_TLS_CERT` / `WEB_TLS_KEY` | off | Paths inside the container to a certificate and its key. Set both to serve the panel over HTTPS. See [Turn on HTTPS](#turn-on-https). |
-| `WEB_BIND` | `0.0.0.0` | Address the panel listens on inside the container. Leave it alone with Docker's normal networking. |
-| `LOGIN_MAX_FAILURES` | `5` | Wrong passwords in a row for one login name from one address before that pair is locked out. A correct password is always accepted. `0` turns the lockout off. |
-| `LOGIN_LOCKOUT_SECONDS` | `60` | How long the lockout lasts. |
-| `TEST_PRINT_COOLDOWN` | `10` | Seconds you must wait between tests. `0` turns it off. **Send Test Print** and **Send Test Message** share this cooldown. |
+| `ADMIN_USER` | `admin` | Panel user name. |
+| `ADMIN_PASS` | required | Panel password. The container will not start without it. |
+| `WEB_BIND` | `0.0.0.0` | Address the panel listens on inside the container. Leave it alone with normal Docker networking. |
+| `WEB_TLS_CERT`, `WEB_TLS_KEY` | empty | Paths inside the container to a certificate and key. Set both to serve HTTPS. See [Turn on HTTPS](#turn-on-https). |
+| `LOGIN_MAX_FAILURES` | `5` | Wrong passwords in a row for one user name from one address before that pair is locked out. `0` turns the lockout off. |
+| `LOGIN_LOCKOUT_SECONDS` | `60` | Length of the lockout. |
+| `TEST_PRINT_COOLDOWN` | `10` | Seconds between test prints and test messages. `0` turns it off. |
 
-**Container (Compose only)**
+### Home Assistant
 
-| Variable | Default | Meaning |
+| Setting | Default | What it does |
 |---|---|---|
-| `MEM_LIMIT` | `512m` | Memory ceiling for the container. Lower it to `384m` on a board with 512 MB of RAM or less. |
+| `HA_DISCOVERY` | `1` | Publish discovery configs so Home Assistant creates the device and sensors. `0` turns it off. |
+| `HA_DISCOVERY_PREFIX` | `homeassistant` | Discovery topic prefix. Change only if Home Assistant uses another one. |
+| `HA_DEVICE_NAME` | `PRINTER_NAME` | Device name in Home Assistant. |
+| `HA_NODE_ID` | derived from the command topic | Fixed id for the discovery topics, so broker ACLs stay the same if the topic changes. |
 
-**Home Assistant**
+### Compose only
 
-| Variable | Default | Meaning |
+These are read by Compose and do not reach the app.
+
+| Setting | Default | What it does |
 |---|---|---|
-| `HA_DISCOVERY` | on | Publish retained discovery configs so Home Assistant creates the device and its sensors. See [Discovery](#discovery-automatic-entities). |
-| `HA_DISCOVERY_PREFIX` | `homeassistant` | Discovery topic prefix. Change only if your Home Assistant uses another one. |
-| `HA_DEVICE_NAME` | `PRINTER_NAME` | Name of the device in Home Assistant. Set it per instance when two printers share a broker. |
-| `HA_NODE_ID` | derived from `MQTT_TOPIC` | Fixed discovery entity prefix. Set it so broker ACLs stay valid when the command topic changes. |
+| `IMAGE_TAG` | `latest` | Image tag to run: `latest`, `beta`, a version such as `1.2.3` or `1.2`, `sha-<commit>`, or `local` for your own build. |
+| `WEB_PUBLISH_BIND` | `0.0.0.0` | Host address the panel port is published on. `127.0.0.1` means this machine only. |
+| `MEM_LIMIT` | `512m` | Container memory limit. Use `384m` on a board with 512 MB of RAM or less. |
 
-### Settings in the panel
+### Settings not passed through by Compose
 
-The panel can change these values, so a plain `docker run` install can set them there instead of in a `.env` (`ADMIN_PASS` is still required at start):
-
-- paper width, extra feed length, printer device
-- MQTT broker, username and password
-- the MQTT topic prefix, which builds all seven topics
-
-Paper width and the device take effect on the next print. A device chosen in the panel is also read by the entrypoint at the next container start, which grants its group (or uses the root fallback); until then, if the app user cannot write it, prints fail with a permission error and a restart fixes that. A broker, login or topic change reconnects within a couple of seconds; the log says `Settings changed: ...`. Home Assistant discovery is republished on that reconnect. If your broker ACL names the discovery prefix, remember that changing the topic prefix changes it too, unless `HA_NODE_ID` is set.
-
-Values are stored in `/app/data/settings.json` inside the container (`SETTINGS_FILE` overrides that path, which is mainly useful for tests). `docker-compose.yml` mounts a named volume there, so they survive `docker compose up -d` and `docker compose down`; `docker compose down -v` removes them. Without Compose, mount a directory at `/app/data` yourself.
-
-**The environment always wins.** If a variable is set and not empty in Compose or `.env`, the panel shows that field as "set in the environment" and cannot change it. The panel fills in the rest.
-
-The saved file contains the MQTT password and is written mode 600, readable only by the app user. The panel shows it to the logged-in admin, like every other setting, so keep the panel on localhost or behind HTTPS. There is no separate panel password for settings; it uses `ADMIN_USER` / `ADMIN_PASS`.
-
-**Send Test Message** in the panel publishes one print job through the broker, so it exercises the login, the topic and the network path, not just the device.
-
-### How jobs are handled
-
-- Jobs print one at a time, in the order they arrive. A slow print never stalls the MQTT connection.
-- If `PRINT_QUEUE_SIZE` jobs are already waiting, or more than `MAX_JOBS_PER_MINUTE` came in the last minute, the **newest** message is dropped. A warning is logged and the drop is [published to MQTT](#dropped-and-failed-jobs).
-- On `docker stop` the job being printed gets up to 10 seconds to finish. Jobs still waiting are discarded and logged.
-- If the broker is down when the container starts, it keeps trying with a growing delay. It also reconnects by itself after an outage.
-
-### Paper width
-
-Set **`PAPER_WIDTH_MM`** in `.env` (or in `docker-compose.yml`) and restart the container, or, when it is not set in the environment, change it in the panel and print again:
-
-```
-PAPER_WIDTH_MM=80
-```
-
-The setting also picks the print area. A "58 mm" roll prints a 48 mm area, using the same 384 dots as 48 mm paper. An 80 mm roll prints 72 mm.
-
-| Value | Print area | Dots | Typical printer |
-|---|---|---|---|
-| `48` (default) | 48 mm | 384 | ZJ-58 / POS58 |
-| `58` | 48 mm | 384 | "58 mm" printers, which print a 48 mm area |
-| `80` | 72 mm | 576 | ZJ-80 and other 80 mm printers |
-
-Any other value is ignored and 48 is used, with a line in the log.
-
-A change saved while a receipt is printing applies to the next receipt. The job in flight keeps the paper width it started with, so its PDF, raster width and band size stay consistent.
-
-**48 mm and 58 mm have been tested on real printers. 80 mm has not.** It is covered by unit tests only. If a receipt comes out cut off or too narrow, set `PAPER_WIDTH_MM` back to `48` and open an issue.
-
-### Long receipts
-
-By default a receipt is at most 480 dot lines, about 60 mm. That is the title, the divider and about 10 lines of message text. If the message is longer, the lines that do not fit are dropped from the bottom (the title and first lines are always kept, so the receipt never loses its top), and the log says:
-
-`Receipt is too long for RASTER_HEIGHT_PX=480; dropping the last N message line(s) from the bottom`
-
-To print longer receipts, raise `RASTER_HEIGHT_PX` in `.env` (for example `1600` for about 200 mm), then run `docker compose up -d` again. Nothing is published to MQTT when a receipt is cut. Only the log shows it.
-
----
-
-## Two printers on two systems
-
-Run one container per printer. The printers can be on two machines or on one;
-either way each container has its own web panel, settings volume and memory
-limit. They share a broker, so every topic must be different, or the printers
-read each other's jobs and overwrite each other's retained state.
-
-**One host per printer.** Clone this repo on each machine and use the same
-`docker-compose.yml`. Only `.env` and the device mapping differ.
-
-`.env` on the first host:
-
-```bash
-MQTT_BROKER=192.0.2.10
-MQTT_USERNAME=printer_one
-MQTT_PASSWORD=broker-password-one
-MQTT_TOPIC_PREFIX=printer_one
-PRINTER_DEVICE=/dev/usb/lp0
-PRINTER_NAME=ReceiptPrinter
-HA_DEVICE_NAME=Printer one
-ADMIN_PASS=panel-password-one
-```
-
-`.env` on the second host is the same with `printer_two` and its own
-passwords. The device can stay `/dev/usb/lp0`; the machines are separate.
-
-`docker-compose.override.yml` on each host:
+`MAX_QUEUED_MESSAGES` and `SETTINGS_FILE` (default `/app/data/settings.json`, where the panel saves its values) are read by the app but are not listed in `docker-compose.yml`. Setting them in `.env` has no effect. To set them, add them to `docker-compose.override.yml`:
 
 ```yaml
 services:
   printmqttify:
-    devices: ["/dev/usb/lp0:/dev/usb/lp0"]
+    environment:
+      - MAX_QUEUED_MESSAGES=512
 ```
 
-Both panels can use port 8080, since they are different machines. Run
-`docker compose up -d` on each host.
+With `docker run`, pass them with `-e` or `--env-file`.
 
-If both printers are on one machine, put both services in one Compose file,
-give the second host port `8081:8080` and the second printer's device, and
-copy the second `.env` values into that service. The rest of this section
-still applies.
+### Settings in the panel
 
-Two USB printers on one machine appear as `/dev/usb/lp0` and `/dev/usb/lp1`,
-and the numbers can swap after a reboot. Point each container at a udev
-symlink (for example `/dev/printer_one`) instead of a number, or check the
-numbers after every reboot.
+These can also be changed in the web panel, without a restart:
 
-**Broker logins and ACL.** Give each container its own broker login instead of one shared account. Mosquitto can then keep each login inside its own topic prefix, so a mistake on one printer cannot print on, or silence, the other.
+- paper width, extra feed length, printer device
+- MQTT broker, user name and password
+- MQTT topic prefix
 
-`/etc/mosquitto/conf.d/printers.conf`:
+Rules:
 
-```conf
-allow_anonymous false
-password_file /etc/mosquitto/passwd
-acl_file /etc/mosquitto/acl
-```
+- A value set in the environment always wins and shows as "set in the environment" (read-only) in the panel. Under Compose, `PAPER_WIDTH_MM`, `PRINTER_DEVICE`, `MQTT_BROKER`, `MQTT_USERNAME` and `MQTT_PASSWORD` are always set, so change those in `.env`.
+- Paper width and device apply to the next print. Broker, login and topic changes reconnect within a few seconds; the log says `Settings changed: ...`.
+- A device chosen in the panel must be an existing character device. If the app cannot write to it, restart the container.
+- Values are saved in `/app/data/settings.json` (mode 600, includes the MQTT password) on the `printmqttify_data` volume. `docker compose down -v` deletes them.
+- Changing the topic prefix also changes the Home Assistant discovery topics, unless `HA_NODE_ID` is set. Update your broker ACL to match.
 
-`/etc/mosquitto/acl`:
+### Paper width
 
-```conf
-# One login per printer. Each one may use its own topic tree and write only
-# its own Home Assistant discovery configs. The discovery prefix is
-# "receiptmqtt_" plus the command topic lowercased, with every run of
-# characters other than a-z/0-9 replaced by "_" (leading/trailing "_"
-# dropped): printer_one/commands -> receiptmqtt_printer_one_commands, and
-# Kitchen-Printer/commands -> receiptmqtt_kitchen_printer_commands. The
-# startup log and the panel's settings page print the exact ACL line.
-user printer_one
-topic readwrite printer_one/#
-topic write homeassistant/+/receiptmqtt_printer_one_commands/+/config
+Set `PAPER_WIDTH_MM` in `.env` and restart, or change it in the panel.
 
-user printer_two
-topic readwrite printer_two/#
-topic write homeassistant/+/receiptmqtt_printer_two_commands/+/config
+| Value | Print area | Dots | Typical printer |
+|---|---|---|---|
+| `48` (default) | 48 mm | 384 | ZJ-58 / POS58 |
+| `58` | 48 mm | 384 | "58 mm" printers |
+| `80` | 72 mm | 576 | ZJ-80 and other 80 mm printers |
 
-# Home Assistant reads every printer (including discovery) and may publish
-# print jobs only
-user ha
-topic read #
-topic write +/commands
-```
+Any other value falls back to `48`. If an 80 mm receipt comes out cut off or too narrow, set it back to `48` and open an issue.
 
-If you do not want to compute the discovery prefix at all, one line per printer is enough, because everything that printer writes under `homeassistant` is discovery output:
+### Long receipts
 
-```conf
-user printer_one
-topic readwrite printer_one/#
-topic write homeassistant/+/+/+/config
-```
+By default a receipt is at most 480 dot lines (about 60 mm): the title, a divider and about 10 lines of text. Extra lines are dropped from the bottom and the log says:
 
-The trade-off: any printer login may then also write the other printer's discovery configs, so a bug or a leaked credential could add or change entities in Home Assistant. It still cannot print on, or silence, the other printer, because print and sensor topics stay inside each login's own tree. Use the longer line above if you want that separation too.
+`Receipt is too long for RASTER_HEIGHT_PX=480; dropping the last N message line(s) from the bottom`
 
-A publish the ACL denies is dropped without an error, and current Mosquitto builds do not log a "Denied PUBLISH" line for it. A broken discovery ACL therefore shows up as entities that never appear, not as a message. Test by attaching a subscriber first and then letting the app reconnect.
-
-Home Assistant fixes the shape of a discovery topic: it must be `<prefix>/<component>/[<node>/]<entity>/config`. A printer cannot get a flatter or separately named subtree under `homeassistant`, so a topic change would not remove that shape; the only choice is what the node segment is called and how the ACL matches it.
-
-The node follows the command topic, so changing the topic prefix from the panel changes the ACL line it needs. Either update the ACL, or set `HA_NODE_ID` to a fixed value such as `printer_one_commands` and write `homeassistant/+/receiptmqtt_printer_one_commands/+/config` in the ACL; then prefix changes never touch the ACL again.
-
-A longer walkthrough, with the topic names, both ACL options and the checks, is in [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md).
-
-Create the three logins and reload the broker:
-
-```bash
-sudo mosquitto_passwd -c /etc/mosquitto/passwd printer_one
-sudo mosquitto_passwd /etc/mosquitto/passwd printer_two
-sudo mosquitto_passwd /etc/mosquitto/passwd ha
-sudo systemctl reload mosquitto
-```
-
-Home Assistant needs nothing per printer: discovery creates one device per command topic. Give each instance its own `HA_DEVICE_NAME` so the two devices are easy to tell apart. See [Home Assistant](#home-assistant).
-
-**Memory.** A container uses about 100-150 MB. One printer per 512 MB board is comfortable. If both printers share one machine, allow at least 1 GB.
+To print longer receipts, raise `RASTER_HEIGHT_PX` (for example `1600` for about 200 mm) and run `docker compose up -d`.
 
 ---
 
-## Security
+## Usage
 
-Read this before you leave the panel or the broker open on your network.
+### Message format
 
-| What | Default | What to do |
-|---|---|---|
-| **Who may print** | Anyone who can publish to the command topic prints. The container does not check who sent a message. | In your broker, allow only Home Assistant to publish to `printer/commands`, and only this container to publish to the other `printer/` topics. This is set up in the broker, not here. |
-| **Broker login and print jobs** | Plain MQTT on port 1883. The password and every message can be read on the network. | Use a TLS listener: `MQTT_PORT=8883`, `MQTT_TLS=1`, and `MQTT_TLS_CA` for a private CA. The container logs a warning at start when there is no login, or when TLS is off and the broker is not on this machine. |
-| **Web panel** | Plain HTTP, published on every interface. The password can be read on the network. | [Turn on HTTPS](#turn-on-https), or set `WEB_PUBLISH_BIND=127.0.0.1` and reach the panel through an SSH tunnel. A note is logged at start whenever the panel is plain HTTP and `WEB_BIND` is not loopback. The container cannot see `WEB_PUBLISH_BIND`, so the note also appears when the port is published on `127.0.0.1` only. |
-| **Panel password guessing** | 5 wrong passwords for one login name from one address lock that pair out for 60 seconds; a correct password is always accepted. | Use a long, unique `ADMIN_PASS`. Behind a reverse proxy all users share the proxy's address, but each login name is counted separately. |
-| **Test print** | One test per 10 seconds: **Send Test Print** and **Send Test Message** share the cooldown. The button sends a header that other websites cannot add. | If you call `/test-print` or `/test-message` with curl, add `-H "X-Requested-With: PrintMQTTify"`. |
-| **Flooding** | At most 16 jobs wait and 30 are accepted per minute, counted for all senders together (MQTT does not tell the container who sent a message). Each message is cut to 65,536 characters and to the lines that fit on one receipt before any drawing starts, and one over 1 MiB is rejected. Every drop is logged and published to `printer/last_error`. | Lower `PRINT_QUEUE_SIZE` or `MAX_JOBS_PER_MINUTE` if you want it stricter, and set the broker's `message_size_limit` (see [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md#bound-the-message-size)) so a huge packet is refused before the container buffers it. |
-| **Container rights** | The app runs as an unprivileged user with almost all Linux capabilities dropped. | If the device file is not group-writable on the host, the app runs as root instead and logs a warning. Make the device mode `660` and group `lp` on the host to avoid that. |
+Publish JSON to the command topic (default `printer/commands`), with `retain` off:
 
-No print server runs in the container. Receipts are rendered to ESC/POS by
-the app and written to `PRINTER_DEVICE` directly, and the availability check
-opens that device itself, so there is no queue, no port 631 and no CUPS
-process to secure.
-
----
-
-### Turn on HTTPS
-
-The panel serves HTTPS when you give it a certificate and key. Without them it serves plain HTTP.
-
-**1. Make a certificate.** Run this on the host, in the folder with `docker-compose.yml`. Add your host name or IP after `certs` if you use one.
-
-```bash
-scripts/make-cert.sh certs printer.local
+```json
+{"printer_name": "ReceiptPrinter", "title": "Shopping", "message": "Milk\nBread"}
 ```
 
-It writes `certs/panel.crt` and `certs/panel.key`. The certificate is left readable by everyone (mode 644); the key is mode 600 and owned by uid/gid 10001, the container's unprivileged app user, so only the panel can read it. If you run the script as a normal user and it cannot change ownership, it prints the `sudo chown 10001:10001 certs/panel.key` command to run. To use your own certificate instead, skip this step.
+- `printer_name` is required but does not choose a printer; every job goes to `PRINTER_DEVICE`.
+- `title` prints in bold above a divider. It is one line; line breaks become spaces.
+- `message` prints below, wrapped to the paper width. Line breaks are kept; runs of spaces and tabs become one space.
+- Latin letters, accented Western letters, digits, curly quotes and dashes print. Emoji and non-Latin scripts print as placeholder marks.
+- Messages over 65,536 characters are cut. Retained messages are ignored.
 
-**2. Mount the folder and set two lines in `.env`.** In `docker-compose.override.yml` add `volumes: ["./certs:/certs:ro"]` under the service. In `.env`:
+### How jobs are handled
 
-```
-WEB_TLS_CERT=/certs/panel.crt
-WEB_TLS_KEY=/certs/panel.key
-```
+- Jobs print one at a time, in arrival order.
+- When `PRINT_QUEUE_SIZE` jobs are waiting, or more than `MAX_JOBS_PER_MINUTE` arrived in the last minute, the newest message is dropped, logged and published to `<prefix>/last_error`.
+- On `docker stop`, the current job gets up to 10 seconds to finish. Waiting jobs are discarded.
+- If the broker is down, the container keeps retrying and reconnects on its own.
 
-**3. Restart** with `docker compose up -d`, then open `https://<host>:8080`.
+### Web panel
 
-| You see | It means | Do this |
-|---|---|---|
-| Browser warns about the certificate | It is self-signed. | Accept it once, or import `panel.crt` into your browser. |
-| Log says "not readable by the app user" | The files are missing or the key is private to another user. | Check the mount path. The certificate must be readable (mode 644); the key must be mode 600 and owned by uid 10001 (run `sudo chown 10001:10001 certs/panel.key`). Until then the panel stays on plain HTTP. |
-| Log says "Using plain HTTP" | Only one of the two settings is set, or the cert or key file cannot be read. | Set both, and make the cert readable by the app user and the key owned by uid 10001. |
+Open `http://<host-ip>:8080` and log in with `ADMIN_USER` / `ADMIN_PASS`.
 
-With curl, add `--cacert certs/panel.crt`. The MQTT connection has its own TLS settings; see `MQTT_TLS` above.
+- **Send Test Print** prints a test pattern directly, without MQTT.
+- **Send Test Message** publishes a print job through the broker, which tests the login, topic and network.
+- `/status` returns JSON with `online`, `device` and, when known, `mqtt_online`.
 
-## If something looks wrong
+To call `/test-print` or `/test-message` with curl, add `-H "X-Requested-With: PrintMQTTify"`.
 
-Run `docker logs printmqttify_container`.
+### MQTT topics
 
-| You see | It means | Do this |
-|---|---|---|
-| `Wrote N ESC/POS bytes to /dev/usb/lpN.` | The job reached the printer. | Nothing. If paper did not move, check the cable and that the printer is on. |
-| `Error printing job: ...` | The job failed, often because the device path is wrong. | Check `PRINTER_DEVICE` and the `devices:` line match. See [`docs/troubleshooting.md`](./docs/troubleshooting.md). |
-| `Device busy (attempt 1/8); retrying shortly` | Something else was using the printer for a moment. | Nothing. It retries for about 2 seconds. |
-| `Receipt is too long for RASTER_HEIGHT_PX...` | The receipt is too long; its bottom lines were dropped. | See [Long receipts](#long-receipts). |
-| `WARNING: print queue full ...` | Jobs arrive faster than they print. | Send fewer, or raise `PRINT_QUEUE_SIZE`. |
-| `WARNING: more than 30 jobs in a minute ...` | Too many messages in one minute. | Find what is sending them, or raise `MAX_JOBS_PER_MINUTE`. |
-| `Error decoding JSON` or `Missing 'printer_name'` | The message was refused. | Fix the payload. Compare it with the example in [Printing a message](#printing-a-message). |
-| `Cannot reach MQTT broker ...; retrying in Ns` | The broker address, port or network is wrong, or the broker is down. | Check `MQTT_BROKER` and `MQTT_PORT`. |
-| `Failed to connect, return code 4` (or `5`) | The broker refused the login (4) or the account is not allowed (5). | Check `MQTT_USERNAME` and `MQTT_PASSWORD`. |
-| `No paper status from ... (printer may be unidirectional)` | The printer does not answer the paper query. | Printing is fine. The paper sensors stay empty. |
-| `Printer device check failed for ...` | Opening the device failed for a reason other than a missing node or a device in use. | Check the device path and permissions; see [`docs/troubleshooting.md`](./docs/troubleshooting.md). |
-| `WARNING: ... is not writable by the unprivileged 'receipt' user` | The app is running as root. | See the container rights row in [Security](#security). |
-| `WARNING: connecting to the MQTT broker without a username and password` | No broker login is set. | Set `MQTT_USERNAME` and `MQTT_PASSWORD`. |
-
-The paper sensors and the availability topic:
-
-| Topic value | It means |
+| Topic | Payload |
 |---|---|
-| `printer/availability` is `online` | The container is running, its printer device opens (or is busy with a job), and the broker granted the command subscription, so jobs can arrive. |
-| `printer/availability` is `offline` | The container stopped, the device file is missing or not accessible (for example, the printer was unplugged), or the broker refused the command subscription. The last case is retried every 30 seconds and clears when the ACL is fixed and the broker grants it. `offline` does not detect a printer that is plugged in but switched off or jammed. |
-| `printer/paper` is `ON` / `OFF` | Paper present / out of paper. |
-| `printer/paper_low` is `ON` / `OFF` | The near-end sensor has tripped / has not. Some printers have no such sensor and always say `OFF`. |
+| `<prefix>/commands` | Print jobs (in). |
+| `<prefix>/availability` | `online` when the container runs, the device opens and the broker granted the command subscription; otherwise `offline`. Does not detect a printer that is switched off or jammed. |
+| `<prefix>/paper` | `ON` paper present, `OFF` out of paper. |
+| `<prefix>/paper_low` | `ON` near-end sensor tripped, `OFF` not. Printers without that sensor always report `OFF`. |
+| `<prefix>/last_error` | JSON: `timestamp` (UTC), `kind` (`dropped` or `failed`), `message` (first 40 characters of the title plus a short error), `dropped_total`, `failed_total`. |
+| `<prefix>/dropped_total` | Jobs dropped since the container started. |
+| `<prefix>/failed_total` | Jobs that failed or were refused since the container started. |
 
-The printer is asked about paper every 60 seconds. When it does not answer, the last value stays.
+All output topics are retained. The paper state is polled every 60 seconds; if the printer does not answer, the last value stays. A message that is not valid JSON, not a JSON object, or has no `printer_name` counts as `failed`.
 
 ---
 
 ## Home Assistant
 
-### Discovery (automatic entities)
+### Discovery
 
-The container publishes retained Home Assistant discovery configs on every MQTT connect, so the printer appears as one device with these entities, with no YAML:
+With `HA_DISCOVERY=1` (the default), the printer appears as one MQTT device with these entities:
 
-| Entity | Type | Source topic |
+| Entity | Type | Topic |
 |---|---|---|
-| Paper | problem binary sensor | `printer/paper` |
-| Paper low | problem binary sensor | `printer/paper_low` |
-| Availability | connectivity binary sensor | `printer/availability` |
-| Last error | sensor (`dropped` or `failed`, JSON attributes) | `printer/last_error` |
-| Dropped jobs | sensor, total increasing | `printer/dropped_total` |
-| Failed jobs | sensor, total increasing | `printer/failed_total` |
+| Paper | problem binary sensor | `<prefix>/paper` |
+| Paper low | problem binary sensor | `<prefix>/paper_low` |
+| Availability | connectivity binary sensor | `<prefix>/availability` |
+| Last error | sensor (`dropped` or `failed`, JSON attributes) | `<prefix>/last_error` |
+| Dropped jobs | sensor, total increasing | `<prefix>/dropped_total` |
+| Failed jobs | sensor, total increasing | `<prefix>/failed_total` |
 
-The discovery id is derived from the command topic (`printer/commands` becomes `receiptmqtt_printer_commands_*`), so two printers with different topics on one broker do not collide; Home Assistant builds entity ids from the device and entity names (see [Entity ids](#entity-ids)). Set `HA_DEVICE_NAME` per instance to give them distinct names in Home Assistant, and `HA_NODE_ID` if you want the prefix fixed (see the ACL note under [Two printers on two systems](#two-printers-on-two-systems)). `HA_DISCOVERY=0` turns discovery off; the topics keep working and you can add the entities by hand (see [Entity ids](#entity-ids)).
+Entity ids come from the device name. With the default name they are `binary_sensor.receiptprinter_paper`, `binary_sensor.receiptprinter_paper_low` and so on. If you set `HA_DEVICE_NAME`, check the ids under **Settings > Devices & Services** and adjust the examples below.
 
-Changing the topic prefix in the panel moves the entity prefix on the next reconnect and clears the old retained availability and discovery configs, so Home Assistant does not keep showing the old entities.
+With `HA_DISCOVERY=0`, create MQTT entities by hand from the topics above.
 
-The startup log and the panel's settings page print the exact broker ACL line for the current prefix, for example `topic write homeassistant/+/receiptmqtt_printer_commands/+/config`.
+The startup log and the panel's settings page show the broker ACL line discovery needs, for example `topic write homeassistant/+/receiptmqtt_printer_commands/+/config`. See [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md).
 
-### Entity ids
-
-Discovery names the entities Paper, Paper low, Availability, Last error,
-Dropped jobs and Failed jobs on the printer's device. Home Assistant builds
-the entity id from the device name and the entity name, so with the default
-device name (`ReceiptPrinter`) they are `binary_sensor.receiptprinter_paper`,
-`binary_sensor.receiptprinter_paper_low` and so on. If you set
-`HA_DEVICE_NAME`, check the ids under Settings → Devices & Services and
-adjust the examples below.
-
-If you set `HA_DISCOVERY=0`, nothing is created automatically. Add MQTT
-entities yourself with the topics and payloads on this page; discovery uses
-the same values.
-
-### Dropped and failed jobs
-
-Jobs the printer never printed are published, not just logged. Topics (all retained):
-
-| Topic | Payload |
-|---|---|
-| `printer/last_error` | JSON: `timestamp` (UTC ISO 8601), `kind` (`dropped` = queue full or too many jobs per minute, `failed` = the job raised or the message was refused), `message`, `dropped_total`, `failed_total`. |
-| `printer/dropped_total` | Integer, jobs dropped since the container started. |
-| `printer/failed_total` | Integer, jobs that failed or were refused since the container started. |
-
-`last_error` is retained, so Home Assistant still shows the most recent problem after a restart. The next error replaces it.
-
-- `message` holds at most the first 40 characters of the job title and, for failures, a short error text. The message body is never published.
-- The counters start at `0` when the container starts. They are published again, with their current values, each time the container reconnects to the broker.
-- A message that is not valid JSON, is not a JSON object, or has no `printer_name` is refused. It counts as `failed` and shows up in `last_error`.
-- You can rename the topics with `MQTT_LAST_ERROR_TOPIC`, `MQTT_DROPPED_TOTAL_TOPIC`, `MQTT_FAILED_TOTAL_TOPIC`, `MQTT_PAPER_TOPIC` and `MQTT_PAPER_LOW_TOPIC` (see [Settings](#settings)).
-- If the broker cannot be reached, the error is logged and printing carries on.
-
-Discovery creates Last error, Dropped jobs and Failed jobs from these topics. Last error shows `dropped` or `failed` and keeps the JSON as attributes, so an automation can read `message` or the counters. The entity ids are listed under [Entity ids](#entity-ids).
-
-### Printing a message
+### Print a message
 
 ```yaml
   - action: mqtt.publish
@@ -514,21 +340,11 @@ Discovery creates Last error, Dropped jobs and Failed jobs from these topics. La
         text"}
 ```
 
-`title` prints bold above a divider, `message` below it, wrapped to the roll width.
-
-- `printer_name` must be in the payload but does not pick a printer. Every job goes to `PRINTER_DEVICE`. Use `ReceiptPrinter`.
-- Line breaks in `message` are kept. Runs of spaces and tabs become one space, so you cannot indent.
-- The title is one line. Line breaks in it become spaces.
-- Letters, numbers, accented Western letters, curly quotes and dashes print. Emoji and non-Latin scripts do not: they come out as placeholder marks.
-- Messages over 65,536 characters are cut.
-- Retained messages on the command topic are ignored. Publish with `retain: false`, as above.
+More examples, including printing a to-do list, are in [`docs/HA Script Examples.md`](./docs/HA%20Script%20Examples.md).
 
 ### Notify when the paper runs out
 
-These examples use the default entity ids. If yours differ, pick the entity
-in the automation editor instead of pasting the id.
-
-Paste into a new automation via **⋮ → Edit in YAML**.
+Paste into a new automation via **⋮ > Edit in YAML**. Replace `notify.mobile_app_your_phone` with your own notify action.
 
 ```yaml
 alias: Receipt printer out of paper
@@ -555,7 +371,7 @@ actions:
       message: Receipt printer is out of paper.
 ```
 
-### Notify when it is running low, and print a reminder
+### Notify when paper is low, and print a reminder
 
 ```yaml
 alias: Receipt printer paper low
@@ -596,11 +412,10 @@ actions:
         Time to replace the roll."}
 ```
 
-Three things worth knowing:
+Notes:
 
-- The `last_triggered` templates reference the automation's own entity ID, which Home Assistant derives from the alias. If you rename the automation, update the template — otherwise it evaluates to `0`, the condition always passes, and you lose the cooldown.
-- Sensors are polled every 60 seconds, so `for: 1 minute` means up to two minutes before a notification fires.
-- The low-paper automation checks the printer is not *already* out, so you do not get both notifications at once.
+- The `last_triggered` template names the automation's own entity id, which comes from its alias. If you rename the automation, update the template, or the cooldown stops working.
+- Sensors are polled every 60 seconds, so a notification can take up to two minutes.
 
 ### Offline alert
 
@@ -623,31 +438,136 @@ actions:
       message: Receipt printer has been offline for 30 minutes.
 ```
 
-The paper sensors go `unavailable` when the container is down or the printer's device node (for example `/dev/usb/lp1`) is gone. This automation cannot see a printer that is plugged in but jammed or switched off.
+The sensors go `unavailable` when the container is down or the printer device is gone. A printer that is plugged in but jammed or switched off is not detected.
 
 ---
 
+## Two printers
+
+Run one container per printer. Each needs its own topic prefix, so the printers do not read each other's jobs.
+
+**One printer per host.** Clone the repo on each host and use the same `docker-compose.yml`. Only `.env` and the device mapping differ. Example `.env` for the first printer:
+
+```bash
+MQTT_BROKER=<mqtt-broker>
+MQTT_USERNAME=printer_one
+MQTT_PASSWORD=<broker-password-one>
+MQTT_TOPIC_PREFIX=printer_one
+PRINTER_DEVICE=/dev/usb/lp0
+HA_DEVICE_NAME=Printer one
+ADMIN_PASS=<panel-password-one>
+```
+
+Use `printer_two` and its own passwords for the second.
+
+**Both printers on one host.** Put two services in one Compose file, give the second one host port `8081:8080`, its own device and its own settings. The `/dev/usb/lpN` numbers can swap after a reboot, so map each container from a udev symlink; see [`docs/hardware-notes.md`](./docs/hardware-notes.md).
+
+**Broker logins.** Give each printer its own broker login, limited to its own topic tree. A ready-made Mosquitto ACL and the checks are in [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md).
+
+**Memory.** Each container uses about 100-150 MB. Allow at least 1 GB of RAM for two printers on one host.
+
 ---
 
-## Credits & thanks
+## Security
 
-This project wouldn't exist without the starting points these two gave it — huge thanks to both:
+| What | Default | What to do |
+|---|---|---|
+| Who may print | Anyone who can publish to the command topic. | In the broker, allow only Home Assistant (or your sender) to publish to `<prefix>/commands`, and only this container to publish to the other `<prefix>/` topics. See [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md). |
+| Broker traffic | Plain MQTT on port 1883. | Use a TLS listener: `MQTT_PORT=8883`, `MQTT_TLS=1`, and `MQTT_TLS_CA` for a private CA. |
+| Web panel | Plain HTTP on every interface. | [Turn on HTTPS](#turn-on-https), or set `WEB_PUBLISH_BIND=127.0.0.1` and reach the panel through an SSH tunnel. Do not expose port 8080 to the internet. |
+| Panel password | 5 wrong passwords lock that user name and address out for 60 seconds. | Use a long, unique `ADMIN_PASS`. |
+| Flooding | 16 waiting jobs, 30 jobs per minute, 1 MiB per message. | Lower `PRINT_QUEUE_SIZE` or `MAX_JOBS_PER_MINUTE` for stricter limits, and set the broker's `message_size_limit`. |
+| Container rights | Runs as an unprivileged user with most capabilities dropped. | Make the printer device group-writable on the host (for example mode `660`, group `lp`). Otherwise the app runs as root and logs a warning. |
 
-- **[Aesgarth/PrintMQTTify](https://github.com/Aesgarth/PrintMQTTify)** — an MQTT-to-CUPS print client, released under Creative Commons Zero v1.0 (CC0-1.0).
-- **[klirichek/zj-58](https://github.com/klirichek/zj-58)** — the ZJ-58/ZJ-80 CUPS driver; [`app/escpos.py`](./app/escpos.py) is a Python port of its ESC/POS output logic. Licensed BSD-2-Clause, © Aleksey N. Vinogradov (klirichek); the notice is kept in [`LICENSE.zj-58`](./LICENSE.zj-58). Thank you for reverse-engineering these printers.
+### Turn on HTTPS
 
-If you find this useful, please go star both repositories above.
+**1. Make a certificate.** In the folder with `docker-compose.yml` (add your host name or IP after `certs`):
+
+```bash
+scripts/make-cert.sh certs <host-name-or-ip>
+```
+
+This writes `certs/panel.crt` (mode 644) and `certs/panel.key` (mode 600, owned by uid 10001, the container's app user). If the script cannot change the owner, run `sudo chown 10001:10001 certs/panel.key`. To use your own certificate, skip this step and give the key the same owner and mode.
+
+**2. Mount the folder.** In `docker-compose.override.yml`, under the service:
+
+```yaml
+    volumes:
+      - ./certs:/certs:ro
+```
+
+**3. Set the paths in `.env`:**
+
+```bash
+WEB_TLS_CERT=/certs/panel.crt
+WEB_TLS_KEY=/certs/panel.key
+```
+
+**4. Restart** with `docker compose up -d` and open `https://<host-ip>:8080`. The browser warns about a self-signed certificate; accept it once or import `panel.crt`. With curl, add `--cacert certs/panel.crt`.
+
+If the log says `Using plain HTTP`, one of the two settings is missing, or the files cannot be read: check the mount path and that the key is owned by uid 10001.
 
 ---
+
+## Updating
+
+Prebuilt image:
+
+```bash
+cd ReceiptMQTT
+git pull
+docker compose pull
+docker compose up -d
+```
+
+Self-built image:
+
+```bash
+git pull
+docker build -f dockerfile -t ghcr.io/rainyvalley/receiptmqtt:local .
+docker compose up -d
+```
+
+Panel settings are kept on the `printmqttify_data` volume. Do not use `docker compose down -v` unless you want to delete them.
+
+---
+
+## Troubleshooting
+
+Run `docker logs printmqttify_container`. More checks are in [`docs/troubleshooting.md`](./docs/troubleshooting.md).
+
+| Log line | Meaning | What to do |
+|---|---|---|
+| `Wrote N ESC/POS bytes to /dev/usb/lpN.` | The job reached the printer. | If no paper moved, check the cable, power and paper. |
+| `Error printing job: ...` | The job failed, usually a wrong device path. | Make `PRINTER_DEVICE` match the `devices:` mapping. |
+| `Device busy (attempt 1/8); retrying shortly` | The device was in use for a moment. | Nothing; it retries for about 2 seconds. |
+| `Receipt is too long for RASTER_HEIGHT_PX=...` | Bottom lines were dropped. | See [Long receipts](#long-receipts). |
+| `WARNING: print queue full ...` | Jobs arrive faster than they print. | Send fewer, or raise `PRINT_QUEUE_SIZE`. |
+| `WARNING: more than 30 jobs in a minute ...` | Rate limit reached. | Find the sender, or raise `MAX_JOBS_PER_MINUTE`. |
+| `Error decoding JSON` or `Missing 'printer_name'` | The message was refused. | Fix the payload; see [Message format](#message-format). |
+| `Cannot reach MQTT broker ...` | Wrong address or port, or the broker is down. | Check `MQTT_BROKER` and `MQTT_PORT`. |
+| `Failed to connect, return code 4` (or `5`) | The broker refused the login. | Check `MQTT_USERNAME` and `MQTT_PASSWORD`. |
+| `ERROR: the broker refused the subscription to ...` | The broker ACL blocks the command topic. | Fix the ACL; the app retries every 30 seconds. See [`docs/mqtt-broker-acls.md`](./docs/mqtt-broker-acls.md). |
+| `No paper status from ... (printer may be unidirectional)` | The printer does not answer paper queries. | Printing still works; the paper sensors stay empty. |
+| `Printer device check failed for ...` | The device could not be opened. | Check the device path and permissions. |
+| `WARNING: ... is not writable by the unprivileged 'receipt' user` | The app is running as root. | Make the device group-writable on the host (mode `660`). |
+| `WARNING: connecting to the MQTT broker without a username and password` | No broker login is set. | Set `MQTT_USERNAME` and `MQTT_PASSWORD`. |
+
+---
+
+## Credits
+
+- [Aesgarth/PrintMQTTify](https://github.com/Aesgarth/PrintMQTTify): the original MQTT print client (CC0-1.0).
+- [klirichek/zj-58](https://github.com/klirichek/zj-58): the ZJ-58/ZJ-80 driver; [`app/escpos.py`](./app/escpos.py) is a Python port of its ESC/POS output logic.
+
+---
+
+## License
+
+This project is licensed under the BSD 2-Clause License; see [`LICENSE`](./LICENSE). Upstream PrintMQTTify code is CC0-1.0. The ESC/POS port in [`app/escpos.py`](./app/escpos.py) remains BSD-2-Clause, © Aleksey N. Vinogradov (klirichek), under the terms in [`LICENSE.zj-58`](./LICENSE.zj-58).
 
 ---
 
 ## A note on AI assistance
 
 Parts of this fork — code, configuration, and documentation — were written with the help of generative AI. Everything in here was reviewed, tested against real hardware, and corrected by a human before being committed; nothing was accepted on the model's say-so. Hardware debugging notes are in [`docs/hardware-notes.md`](./docs/hardware-notes.md).
-
----
-
-## License
-
-This project is BSD 2-Clause, © rosco@rosco.cloud; see [`LICENSE`](./LICENSE). Upstream PrintMQTTify code is Creative Commons Zero v1.0 (CC0-1.0). The Python port of the ZJ-58/ZJ-80 ESC/POS output logic ([`app/escpos.py`](./app/escpos.py)) remains BSD-2-Clause, © Aleksey N. Vinogradov (klirichek), under the terms in [`LICENSE.zj-58`](./LICENSE.zj-58).

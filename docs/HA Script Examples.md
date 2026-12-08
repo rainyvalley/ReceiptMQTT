@@ -1,32 +1,34 @@
-# Shopping List Automation Scripts
+# Home Assistant script examples: print a shopping list
 
-This document showcases two scripts for automating the categorization and printing of a shopping list:
+Two Home Assistant scripts that print the open items of a to-do list:
 
-1. **Original Script**: A basic script that retrieves a shopping list, adds checkboxes, and sends it to a printer.
-2. **AI-Powered Script**: An enhanced script that uses OpenAI's conversational capabilities to categorize the shopping list and add checkboxes only to the items within categories.
+1. **Plain list**: prints each item with a checkbox.
+2. **Grouped list**: asks a conversation agent (for example an LLM integration) to group the items by category, then prints them.
+
+Before you use them:
+
+- Replace `todo.shopping_list` with your own to-do entity (in both places in each script).
+- Replace `printer/commands` with your command topic if you changed `MQTT_TOPIC_PREFIX`.
+- For the grouped list, replace `conversation.your_agent` with the entity id of your conversation agent.
+- About 10 lines of text fit on one receipt by default. For longer lists, raise `RASTER_HEIGHT_PX` (see [Long receipts](../README.md#long-receipts)).
 
 ---
 
-## Original Script
+## Plain list
 
 ```yaml
 alias: Print Shopping List
 sequence:
-  - data:
-      status: needs_action
+  - action: todo.get_items
     target:
-      entity_id: todo.mealie_shopping_list
+      entity_id: todo.shopping_list
+    data:
+      status: needs_action
     response_variable: shopping_list_response
-    action: todo.get_items
-
-  - data:
-      message: "Shopping List Response: {{ shopping_list_response }}"
-      level: info
-    action: system_log.write
 
   - variables:
       shopping_list_message: >
-        {%- set items = shopping_list_response['todo.mealie_shopping_list']['items'] -%}
+        {%- set items = shopping_list_response['todo.shopping_list']['items'] -%}
         {%- for item in items -%}
         [ ] {{ item['summary'] }}
         {%- if not loop.last -%}
@@ -34,7 +36,8 @@ sequence:
         {%- endif -%}
         {%- endfor -%}
 
-  - data:
+  - action: mqtt.publish
+    data:
       topic: printer/commands
       payload: |
         {%- set payload = {
@@ -43,27 +46,26 @@ sequence:
           "message": shopping_list_message
         } -%}
         {{ payload | tojson }}
-    action: mqtt.publish
 mode: single
 ```
 
 ---
 
-## AI-Powered Script
+## Grouped list
 
 ```yaml
 alias: Print Categorized Shopping List
 sequence:
-  - data:
-      status: needs_action
+  - action: todo.get_items
     target:
-      entity_id: todo.mealie_shopping_list
+      entity_id: todo.shopping_list
+    data:
+      status: needs_action
     response_variable: shopping_list_response
-    action: todo.get_items
 
   - variables:
       shopping_list_items: >
-        {%- set items = shopping_list_response['todo.mealie_shopping_list']['items'] -%}
+        {%- set items = shopping_list_response['todo.shopping_list']['items'] -%}
         {%- for item in items -%}
         {{ item['summary'] }}
         {%- if not loop.last -%}
@@ -71,13 +73,12 @@ sequence:
         {%- endif -%}
         {%- endfor -%}
 
-  - service: conversation.process
+  - action: conversation.process
     data:
       text: >
         Categorize: {{ shopping_list_items }}
       language: EN
-      agent_id: conversation.chatgpt
-      conversation_id: my_conversation_1
+      agent_id: conversation.your_agent
     response_variable: categorized_response
 
   - variables:
@@ -95,12 +96,8 @@ sequence:
         {%- endif -%}
         {%- endfor -%}
 
-  - data:
-      message: "Categorized Shopping List with Checkboxes:\n{{ categorized_message }}"
-      level: info
-    action: system_log.write
-
-  - data:
+  - action: mqtt.publish
+    data:
       topic: printer/commands
       payload: |
         {%- set payload = {
@@ -109,15 +106,17 @@ sequence:
           "message": categorized_message
         } -%}
         {{ payload | tojson }}
-    action: mqtt.publish
 mode: single
 ```
 
+The grouping depends on the agent's reply. Lines starting with `-` (and without a `:`) get a checkbox; other lines, such as category headings, print as they are.
+
 ---
 
-## Example Outputs
+## Example output
 
-### Original Script Output
+Plain list:
+
 ```plaintext
 [ ] Milk
 [ ] Bread
@@ -125,29 +124,15 @@ mode: single
 [ ] Sausages
 ```
 
-### AI-Powered Script Output
+Grouped list:
+
 ```plaintext
 Dairy:
-[ ] Milk
+[ ] - Milk
 Bakery:
-[ ] Bread
-Fruits:
-[ ] Apples
+[ ] - Bread
+Fruit:
+[ ] - Apples
 Meat:
-[ ] Sausages
+[ ] - Sausages
 ```
-
----
-
-## Features Comparison
-
-| Feature                        | Original Script | AI-Powered Script |
-|--------------------------------|-----------------|-------------------|
-| Retrieve shopping list         | ✅              | ✅                |
-| Add checkboxes to items        | ✅              | ✅                |
-| Categorize items dynamically   | ❌              | ✅                |
-| Add checkboxes only to items   | ❌              | ✅                |
-
----
-
-This enhanced AI-powered script showcases the integration of OpenAI to provide smarter categorization, improving the usability and clarity of the printed shopping list.
