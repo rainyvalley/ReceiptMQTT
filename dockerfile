@@ -4,7 +4,7 @@
 # Alpine's armhf port targets ARMv6 (hard-float), which ARMv7 also runs, so
 # the same Dockerfile serves amd64, arm64, arm/v6 and arm/v7 from one distro
 # and one package set.
-FROM alpine:3.24
+FROM alpine:3.25
 
 ENV APP_DIR=/app
 
