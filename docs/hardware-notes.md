@@ -71,7 +71,7 @@ The settings that shape the output:
 | `CUTTING` | `0` no cut, `1` cut after each page, `2` cut at the end of the job. |
 | `BLANK_SPACE` | `1` skips trailing blank space, `0` feeds it. |
 | `CASH_DRAWER1`, `CASH_DRAWER2` | `1` open the drawer before printing, `2` after. |
-| `RASTER_HEIGHT_PX` | Maximum receipt length in dot lines. Each receipt is only as long as its content, up to this limit. |
+| `RASTER_HEIGHT_PX` | Maximum receipt length in dot lines (default 1600, about 200 mm). Each receipt is only as long as its content, up to this limit. |
 
 ## Capture output without a printer
 

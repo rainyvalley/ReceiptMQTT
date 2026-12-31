@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 import types
 
 import pytest
@@ -23,6 +24,9 @@ class FakeClient:
 @pytest.fixture(autouse=True)
 def fake_client(monkeypatch):
     h.shutdown_worker()
+    h._COUNTER_STATE.update(client=None, published_at=0.0, dropped=0,
+                            failed=0, dirty=False)
+    h._LAST_ERROR_STATE.update(client=None, published_at=0.0, pending=None)
     c = FakeClient()
     monkeypatch.setattr(h, "_CLIENT", c)
     yield c
@@ -184,6 +188,80 @@ def test_queue_full_publish_is_logged_not_raised(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "outbound queue full" in out
     assert str(h.MAX_QUEUED_MESSAGES) in out
+
+
+def test_failed_last_error_publish_stays_pending_and_flush_retries(
+        monkeypatch):
+    monkeypatch.setattr(h, "_CLIENT", FakeClient(fail=True))
+    h._LAST_ERROR_STATE.update(client=None, published_at=0.0, pending=None)
+    h.report_event("failed", "t", "boom", 0, 1)
+    assert h._LAST_ERROR_STATE["pending"] is not None
+
+    good = FakeClient()
+    monkeypatch.setattr(h, "_CLIENT", good)
+    h.flush_last_error()
+    assert last_error(good)["kind"] == "failed"
+    assert h._LAST_ERROR_STATE["pending"] is None
+
+
+def test_first_last_error_publish_failure_is_retried_on_next_event(
+        monkeypatch):
+    bad = FakeClient(fail=True)
+    monkeypatch.setattr(h, "_CLIENT", bad)
+    h._LAST_ERROR_STATE.update(client=None, published_at=0.0, pending=None)
+    h.report_event("dropped", "first", "", 1, 0)
+    assert h._LAST_ERROR_STATE["pending"] is not None
+
+    good = FakeClient()
+    monkeypatch.setattr(h, "_CLIENT", good)
+    h.report_event("failed", "second", "boom", 1, 1)
+    body = last_error(good)
+    assert body["kind"] == "failed" and "second" in body["message"]
+    assert h._LAST_ERROR_STATE["pending"] is None
+
+
+def test_stale_counter_snapshot_does_not_rewind_totals(fake_client, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(h.time, "monotonic", lambda: now[0])
+    h.publish_counters(6, 2, force=True)
+    h.publish_counters(5, 1, force=True)
+    assert h._COUNTER_STATE["dropped"] == 6
+    assert h._COUNTER_STATE["failed"] == 2
+    sent = {p[0]: p[1] for p in fake_client.published}
+    assert sent[h.dropped_total_topic] == "6"
+    assert sent[h.failed_total_topic] == "2"
+
+
+def test_held_back_counter_is_flushed_without_waiting_for_poll_interval(
+        fake_client, settings_file, monkeypatch):
+    monkeypatch.setattr(h, "printer_device_status",
+                        lambda path=None: (True, "probe"))
+    monkeypatch.setattr(h, "query_paper", lambda: None)
+    h.SHUTDOWN.clear()
+    t = h.publish_availability(fake_client, interval=60)
+    try:
+        deadline = time.time() + 3
+        while not fake_client.published and time.time() < deadline:
+            time.sleep(0.01)
+        h.publish_counters(1, 0)          # first update goes out at once
+        fake_client.published.clear()
+        h.publish_counters(2, 1)          # held by the 1 s coalescing window
+        assert fake_client.published == []
+        start = time.time()
+        deadline = start + 4
+        sent = {}
+        while time.time() < deadline:
+            sent = {p[0]: p[1] for p in fake_client.published}
+            if sent.get(h.dropped_total_topic) == "2":
+                break
+            time.sleep(0.02)
+        assert sent.get(h.dropped_total_topic) == "2"
+        assert sent.get(h.failed_total_topic) == "1"
+        assert time.time() - start < 4
+    finally:
+        h.SHUTDOWN.set()
+        t.join(3)
+        h.SHUTDOWN.clear()
 
 
 def test_failed_counter_publish_stays_dirty_and_flush_retries(monkeypatch):

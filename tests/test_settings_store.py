@@ -288,6 +288,17 @@ class TestPrinterDevice:
         assert any("character device" in e for e in result["errors"])
         assert not (tmp_path / "s.json").exists()
 
+    def test_symlink_to_character_device_is_refused(self, tmp_path):
+        if not os.path.exists("/dev/null"):
+            pytest.skip("/dev/null not available")
+        link = tmp_path / "null-link"
+        link.symlink_to("/dev/null")
+        result = settings_store.update(
+            {"PRINTER_DEVICE": str(link)}, env={},
+            path=tmp_path / "s.json")
+        assert result["saved"] is False
+        assert any("character device" in e for e in result["errors"])
+
     def test_symlink_out_of_temp_dir_is_refused(self, tmp_path, monkeypatch):
         allowed = tmp_path / "allowed"
         allowed.mkdir()
@@ -395,6 +406,25 @@ class TestTopicPrefix:
         assert values["MQTT_TOPIC_PREFIX"] == "printer"
         assert values["MQTT_TOPIC"] == "printer/commands"
         assert "Ignoring invalid MQTT_TOPIC_PREFIX" in capsys.readouterr().out
+
+    def test_invalid_env_prefix_warning_is_printed_once(self, tmp_path,
+                                                        capsys):
+        env = {"MQTT_TOPIC_PREFIX": "bad prefix twice-test"}
+        for _ in range(3):
+            values = settings_store.effective(env=env,
+                                              path=tmp_path / "s.json")
+            assert values["MQTT_TOPIC_PREFIX"] == "printer"
+        out = capsys.readouterr().out
+        assert out.count("Ignoring invalid MQTT_TOPIC_PREFIX") == 1
+
+    @pytest.mark.parametrize("bad", [
+        "printer/#", "$SYS/paper", "bad topic", "paper\nFORGED"])
+    def test_invalid_env_topic_override_falls_back_to_prefix(
+            self, tmp_path, capsys, bad):
+        values = settings_store.effective(
+            env={"MQTT_PAPER_TOPIC": bad}, path=tmp_path / "s.json")
+        assert values["MQTT_PAPER_TOPIC"] == "printer/paper"
+        assert "Ignoring invalid MQTT_PAPER_TOPIC" in capsys.readouterr().out
 
     def test_env_prefix_overrides_legacy_per_topic_values(self, tmp_path):
         # A prefix from env/panel owns every topic. Saved per-topic values

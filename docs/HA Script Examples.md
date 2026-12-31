@@ -10,7 +10,7 @@ Before you use them:
 - Replace `todo.shopping_list` with your own to-do entity (in both places in each script).
 - Replace `printer/commands` with your command topic if you changed `MQTT_TOPIC_PREFIX`.
 - For the grouped list, replace `conversation.your_agent` with the entity id of your conversation agent.
-- About 10 lines of text fit on one receipt by default. For longer lists, raise `RASTER_HEIGHT_PX` (see [Long receipts](../README.md#long-receipts)).
+- About 40 lines of text fit on one receipt by default (about 200 mm). For longer lists, raise `RASTER_HEIGHT_PX` (see [Long receipts](../README.md#long-receipts)).
 
 ---
 

@@ -19,6 +19,27 @@ import threading
 
 SETTINGS_FILE = os.getenv("SETTINGS_FILE") or "/app/data/settings.json"
 
+_WARN_LOCK = threading.Lock()
+_WARNED = set()
+
+
+def _warn_once(key, message):
+    """Print an invalid-setting warning only once per process/raw value."""
+    with _WARN_LOCK:
+        if key in _WARNED:
+            return
+        _WARNED.add(key)
+    print(message)
+
+
+def _valid_topic(value):
+    """Same constraints panel validation applies to a plain MQTT topic."""
+    return (bool(value)
+            and not value.startswith("$")
+            and not any(ch in "#+" or ch.isspace() for ch in value)
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+            and len(value) <= 65535)
+
 KEYS = ("PAPER_WIDTH_MM", "EXTRA_FEED_MM", "MQTT_BROKER", "MQTT_USERNAME",
         "MQTT_PASSWORD",
         "MQTT_TOPIC_PREFIX", "MQTT_TOPIC", "MQTT_AVAILABILITY_TOPIC",
@@ -181,6 +202,7 @@ def normalize_prefix(value):
     if (not value or value.startswith(("/", "$"))
             or any(ch in "#+" for ch in value)
             or any(ch.isspace() for ch in value)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
             or len(value) > MAX_LENGTHS["MQTT_TOPIC_PREFIX"]):
         return None
     return value
@@ -199,8 +221,9 @@ def effective(env=None, path=None):
     if env_prefix is not None:
         normalized = normalize_prefix(env_prefix)
         if normalized is None:
-            print(f"Ignoring invalid MQTT_TOPIC_PREFIX={env_prefix!r}; "
-                  "using the saved prefix or the default")
+            _warn_once(("env-prefix", env_prefix),
+                       f"Ignoring invalid MQTT_TOPIC_PREFIX={env_prefix!r}; "
+                       "using the saved prefix or the default")
             env_prefix = None
         else:
             env_prefix = normalized
@@ -208,8 +231,9 @@ def effective(env=None, path=None):
     if stored_prefix is not None:
         normalized = normalize_prefix(stored_prefix)
         if normalized is None:
-            print(f"Ignoring invalid saved MQTT_TOPIC_PREFIX="
-                  f"{stored_prefix!r}; using the default")
+            _warn_once(("saved-prefix", stored_prefix),
+                       f"Ignoring invalid saved MQTT_TOPIC_PREFIX="
+                       f"{stored_prefix!r}; using the default")
             stored_prefix = None
         else:
             stored_prefix = normalized
@@ -223,8 +247,18 @@ def effective(env=None, path=None):
         if key == "MQTT_TOPIC_PREFIX":
             continue
         override = env_value(key, env)
+        source = "env"
         if override is None and key in TOPIC_SUFFIXES:
             override = saved_topics.get(key)
+            source = "saved"
+        if override is not None and key in TOPIC_SUFFIXES:
+            if not _valid_topic(override):
+                fallback = f"{prefix}/{TOPIC_SUFFIXES[key]}"
+                label = (f"{key}" if source == "env" else f"saved {key}")
+                _warn_once(("topic", source, key, override),
+                           f"Ignoring invalid {label}={override!r}; "
+                           f"using {fallback}")
+                override = None
         if override is not None:
             values[key] = override
         elif key in TOPIC_SUFFIXES:
@@ -243,12 +277,14 @@ def _is_allowed_device(path):
     a typo or an unplugged printer would otherwise be saved happily and
     every later job would fail on the worker. The one regular-file exception
     is a path under /tmp, which is how scripts/smoke_test.sh (and hardware-
-    free tests) feed the pipeline without a printer. The path is resolved
-    first, so a symlink cannot smuggle in another file.
+    free tests) feed the pipeline without a printer. Symlinks are rejected
+    (lstat), so a link cannot smuggle in another device or file.
     """
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
         return False
     if stat.S_ISCHR(st.st_mode):
         return True

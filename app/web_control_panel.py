@@ -470,8 +470,10 @@ def test_print():
         return jsonify({"success": True,
                         "output": f"wrote {n} bytes to {device}"})
     except OSError as e:
+        device = current_device()
+        print(f"Test print failed: {device}: {e}")
         return jsonify({"success": False,
-                        "error": f"{current_device()}: {e}"}), 502
+                        "error": f"{device}: {e}"}), 502
 
 
 def _settings_guard():
@@ -553,6 +555,7 @@ def test_message():
     try:
         topic_used = publish_test_message()
     except Exception as e:
+        print(f"Test message failed: {e}")
         return jsonify({"success": False,
                         "error": f"could not publish: {e}"}), 502
     return jsonify({"success": True,

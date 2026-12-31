@@ -91,6 +91,20 @@ def test_worker_survives_job_exception(worker, capsys):
     assert "gs exploded" in capsys.readouterr().out
 
 
+def test_worker_failure_log_includes_label_and_exception_type(worker,
+                                                               capsys):
+    def boom():
+        raise RuntimeError("gs exploded")
+
+    boom.label = "Receipt 42"
+    worker.submit(boom, label="Receipt 42")
+    worker.flush()
+    out = capsys.readouterr().out
+    assert "Receipt 42" in out
+    assert "RuntimeError" in out
+    assert "gs exploded" in out
+
+
 def test_stop_joins_idle_worker_and_discards_queue():
     w = h.PrintWorker(maxsize=3)
     started, release = threading.Event(), threading.Event()

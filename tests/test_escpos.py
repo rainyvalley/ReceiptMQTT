@@ -143,6 +143,23 @@ class TestRasterizeRows:
         assert skiplines(escpos.SKIPPED_BLANK_LINES) * 2 in out
         assert out.startswith(skiplines(escpos.SKIPPED_BLANK_LINES))
 
+    def test_partial_trailing_blank_rows_feed_exact_line_count(self):
+        rows = [b"\xff" * 48] * 24 + [b"\x00" * 48]
+        out = rasterize_rows(rows, EscposSettings(blank_space=0,
+                                                  feed_dist=0, cutting=0))
+        assert out.endswith(skiplines(0) + skiplines(1))
+        assert skiplines(escpos.SKIPPED_BLANK_LINES) not in out
+
+    def test_full_then_partial_blank_bands_feed_exact_total_lines(self):
+        rows = ([b"\xff" * 48] * 24 + [b"\x00" * 48] * 24
+                + [b"\x00" * 48] * 3)
+        out = rasterize_rows(rows, EscposSettings(blank_space=0,
+                                                  feed_dist=0, cutting=0))
+        assert out.endswith(skiplines(0)
+                            + skiplines(escpos.SKIPPED_BLANK_LINES)
+                            + skiplines(3))
+        assert skiplines(escpos.SKIPPED_BLANK_LINES) * 2 not in out
+
     def test_blank_band_before_content_leads_to_one_skip_feed(self):
         rows = [b"\x00" * 48] * 24 + [b"\xff" * 48] * 24
         out = rasterize_rows(rows, EscposSettings())
@@ -305,6 +322,12 @@ class TestPaperWidth:
     def test_bad_value_falls_back_to_48(self, raw, capsys):
         assert escpos.paper_width_mm({"PAPER_WIDTH_MM": raw}) == 48
         assert "PAPER_WIDTH_MM" in capsys.readouterr().out
+
+    def test_bad_value_warning_is_printed_once(self, capsys):
+        for _ in range(3):
+            assert escpos.paper_width_mm({"PAPER_WIDTH_MM": "999"}) == 48
+        out = capsys.readouterr().out
+        assert out.count("Ignoring invalid PAPER_WIDTH_MM") == 1
 
     def test_module_follows_env(self, monkeypatch):
         import importlib

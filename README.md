@@ -13,7 +13,7 @@ It also publishes the printer's paper state, availability and failed jobs to MQT
 
 Limits:
 
-- About 10 lines of message text fit on one receipt by default. Longer messages lose lines from the bottom. See [Long receipts](#long-receipts).
+- About 40 lines of message text fit on one receipt by default (1600 dot lines, about 200 mm). Longer messages lose lines from the bottom. See [Long receipts](#long-receipts).
 - The paper sensors need a printer that can answer back (bidirectional). On a send-only printer, printing works and the sensors stay empty.
 
 ---
@@ -159,7 +159,7 @@ Most installs only set `MQTT_TOPIC_PREFIX`. Leave the single-topic settings empt
 | `BLANK_SPACE` | `1` | `1` skips blank space at the end of a receipt. `0` feeds it. |
 | `CASH_DRAWER1`, `CASH_DRAWER2` | `0` | `0` off. `1` open the drawer before printing. `2` open it after. |
 | `RASTER_WIDTH_PX` | empty | Print area in dots. Leave empty; `PAPER_WIDTH_MM` sets it. |
-| `RASTER_HEIGHT_PX` | `480` | Longest receipt in dot lines (480 is about 60 mm). See [Long receipts](#long-receipts). |
+| `RASTER_HEIGHT_PX` | `1600` | Longest receipt in dot lines (1600 is about 200 mm). See [Long receipts](#long-receipts). |
 | `RASTER_DPI_X`, `RASTER_DPI_Y` | `203` | Print resolution. |
 
 ### Queue and limits
@@ -246,11 +246,11 @@ Any other value falls back to `48`. If an 80 mm receipt comes out cut off or too
 
 ### Long receipts
 
-By default a receipt is at most 480 dot lines (about 60 mm): the title, a divider and about 10 lines of text. Extra lines are dropped from the bottom and the log says:
+By default a receipt is at most 1600 dot lines (about 200 mm): the title, a divider and about 40 lines of text. Each receipt is only as long as its content, so a short message stays short. Extra lines are dropped from the bottom and the log says:
 
-`Receipt is too long for RASTER_HEIGHT_PX=480; dropping the last N message line(s) from the bottom`
+`Receipt is too long for RASTER_HEIGHT_PX=1600; dropping the last N message line(s) from the bottom`
 
-To print longer receipts, raise `RASTER_HEIGHT_PX` (for example `1600` for about 200 mm) and run `docker compose up -d`.
+To print longer receipts, raise `RASTER_HEIGHT_PX` (for example `3200` for about 400 mm) and run `docker compose up -d`. Lower it if long receipts should not use that much paper.
 
 ---
 

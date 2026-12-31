@@ -73,6 +73,10 @@ def current_paper_profile():
                             PAPER_WIDTH_PX, MAX_WIDTH_BYTES)
 
 
+_WIDTH_WARN_LOCK = threading.Lock()
+_WIDTH_WARNED = set()
+
+
 def paper_width_mm(env=None):
     """PAPER_WIDTH_MM from the environment: 48 (default), 58 or 80."""
     raw = (os.environ if env is None else env).get("PAPER_WIDTH_MM", "").strip()
@@ -83,8 +87,12 @@ def paper_width_mm(env=None):
     except ValueError:
         mm = 0
     if mm not in PAPER_PROFILES:
-        print(f"Ignoring invalid PAPER_WIDTH_MM={raw!r}; using 48 "
-              f"(allowed: 48, 58, 80)")
+        with _WIDTH_WARN_LOCK:
+            first = raw not in _WIDTH_WARNED
+            _WIDTH_WARNED.add(raw)
+        if first:
+            print(f"Ignoring invalid PAPER_WIDTH_MM={raw!r}; using 48 "
+                  f"(allowed: 48, 58, 80)")
         return 48
     return mm
 
@@ -218,7 +226,8 @@ def rasterize_rows(rows, settings, profile=None):
     it is omitted the active profile is read once at entry; callers that
     rasterise several pages must pass the same value to every page.
 
-    Fully blank bands are skipped (ESC J 24 per band; printed out only when
+    Fully blank rows are skipped (ESC J per blank row, chunked at
+    SKIPPED_BLANK_LINES; trailing blank rows are printed out only when
     blank_space == 0); printed bands flush with ESC J 0. Page-End feeds
     feed_dist x ESC J 0x18, then the extra feed length, then per-page cutting
     when cutting == 1.
@@ -231,7 +240,7 @@ def rasterize_rows(rows, settings, profile=None):
     width_bytes = min(row_bytes, profile.max_width_bytes)
 
     y = 0
-    zeroy = 0
+    zero_rows = 0
     while y < total:
         rest = total - y
         if rest > MAX_BAND_LINES:
@@ -243,20 +252,23 @@ def rasterize_rows(rows, settings, profile=None):
             band[j * width_bytes:(j + 1) * width_bytes] = rows[y - rest + j][:width_bytes]
 
         if not any(band):
-            zeroy += 1
+            zero_rows += rest
             continue
 
-        for _ in range(zeroy):
-            out += skiplines(SKIPPED_BLANK_LINES)
-        zeroy = 0
+        while zero_rows > 0:
+            step = min(zero_rows, SKIPPED_BLANK_LINES)
+            out += skiplines(step)
+            zero_rows -= step
 
         out += raster_header(width_bytes, rest)
         out += band
         out += skiplines(0)
 
     if not settings.blank_space:
-        for _ in range(zeroy):
-            out += skiplines(SKIPPED_BLANK_LINES)
+        while zero_rows > 0:
+            step = min(zero_rows, SKIPPED_BLANK_LINES)
+            out += skiplines(step)
+            zero_rows -= step
 
     for _ in range(settings.feed_dist):
         out += skiplines(ENDPAGE_FEED)

@@ -145,14 +145,59 @@ class TestOnMessage:
         assert len(recorded_jobs) == 1
         assert len(recorded_jobs[0][1]) == h.MAX_MESSAGE_CHARS
 
-    @pytest.mark.parametrize("title,message", [
-        (123, 4.5), (None, None), (["a", "b"], {"k": "v"}), (True, False)])
-    def test_non_string_title_and_message_coerced(self, recorded_jobs, title, message):
+    @pytest.mark.parametrize("title,message,expected", [
+        (123, 4.5, ("123", "4.5")),
+        (None, None, ("Print Job", "No message provided")),
+        (["a", "b"], {"k": "v"}, ("['a', 'b']", "{'k': 'v'}")),
+        (True, False, ("True", "False")),
+        ("", "", ("Print Job", "No message provided")),
+    ])
+    def test_non_string_title_and_message_coerced(
+            self, recorded_jobs, title, message, expected):
         raw = json.dumps({"printer_name": "P", "title": title,
                           "message": message}).encode()
         h.on_message(None, None, FakeMsg(raw))
         h.flush_jobs()
-        assert recorded_jobs == [(str(title), str(message))]
+        assert recorded_jobs == [expected]
+
+    def test_json_null_title_and_message_use_defaults(self, recorded_jobs):
+        raw = json.dumps({"printer_name": "P", "title": None,
+                          "message": None}).encode()
+        h.on_message(None, None, FakeMsg(raw))
+        h.flush_jobs()
+        assert recorded_jobs == [("Print Job", "No message provided")]
+
+    def test_unexpected_handler_error_is_not_reported_as_non_object(
+            self, monkeypatch, capsys):
+        class BrokenPayload(dict):
+            def get(self, key, default=None):
+                raise RuntimeError("boom in get")
+
+        events = []
+
+        class Worker:
+            def reject(self, label, detail):
+                events.append((label, detail))
+
+        monkeypatch.setattr(h.json, "loads", lambda text: BrokenPayload())
+        monkeypatch.setattr(h, "get_worker", lambda: Worker())
+        raw = json.dumps({"printer_name": "P"}).encode()
+        h.on_message(None, None, FakeMsg(raw))
+        out = capsys.readouterr().out
+        assert "RuntimeError: boom in get" in out
+        assert len(events) == 1
+        assert "internal error: RuntimeError: boom in get" in events[0][1]
+        assert "not a JSON object" not in events[0][1]
+
+    def test_control_characters_in_topic_are_escaped_in_log(
+            self, recorded_jobs, capsys):
+        raw = json.dumps({"printer_name": "P", "message": "m"}).encode()
+        h.on_message(None, None,
+                     FakeMsg(raw, topic="printer/commands\nFORGED"))
+        h.flush_jobs()
+        out = capsys.readouterr().out
+        assert "printer/commands\\nFORGED" in out
+        assert "printer/commands\nFORGED" not in out
 
     def test_long_title_capped(self, recorded_jobs):
         raw = json.dumps({"printer_name": "P", "title": "T" * 1000,
@@ -276,6 +321,26 @@ class TestSendRawToPrinter:
         assert exc.value.errno == errno.EBUSY
         assert len(attempts) == h.DEVICE_BUSY_RETRIES
 
+    def test_final_busy_attempt_does_not_announce_or_sleep_retry(
+            self, monkeypatch, capsys):
+        monkeypatch.setattr(h, "DEVICE_BUSY_RETRIES", 2)
+        attempts = []
+
+        def busy(path, data):
+            attempts.append(1)
+            raise OSError(errno.EBUSY, "Device busy")
+
+        monkeypatch.setattr(h, "_write_device", busy)
+        sleeps = []
+        monkeypatch.setattr(h.time, "sleep", lambda s: sleeps.append(s))
+        with pytest.raises(OSError):
+            h.write_device_retrying("/tmp/dev", b"data")
+        assert len(attempts) == 2
+        assert len(sleeps) == 1
+        out = capsys.readouterr().out
+        assert out.count("retrying shortly") == 1
+        assert "giving up" in out
+
     def test_other_errno_fails_immediately(self, monkeypatch):
         attempts = []
 
@@ -312,6 +377,13 @@ class TestSendRawToPrinter:
         assert n == 6
         # each write is handed the not-yet-written remainder
         assert chunks == [b"abcdef", b"cdef", b"ef"]
+
+    def test_regular_file_is_truncated_before_writing(self, tmp_path):
+        sink = tmp_path / "capture.bin"
+        sink.write_bytes(b"")
+        h._write_device(str(sink), b"a much longer first receipt")
+        h._write_device(str(sink), b"short")
+        assert sink.read_bytes() == b"short"
 
     def test_stalled_device_times_out_instead_of_wedging_the_worker(
             self, monkeypatch):
@@ -747,6 +819,25 @@ class TestPaperQuery:
         assert h.query_paper() is None
         assert sink.read_bytes() == b"captured receipt bytes"
 
+    def test_missing_device_errno_is_logged_and_throttled(
+            self, monkeypatch, capsys):
+        real_stat = os.stat
+
+        def char_stat(path):
+            return real_stat("/dev/null")
+
+        def fail_open(path, flags):
+            raise OSError(errno.ENODEV, "No such device")
+
+        monkeypatch.setattr(h, "printer_device", "/dev/lp-enodev-test")
+        monkeypatch.setattr(h.os, "stat", char_stat)
+        monkeypatch.setattr(h.os, "open", fail_open)
+        assert h.query_paper() is None
+        assert h.query_paper() is None
+        out = capsys.readouterr().out
+        assert out.count("Paper status query failed") == 1
+        assert "ENODEV" in out
+
     def test_character_device_is_still_queried(self, monkeypatch):
         written = []
         real_write = os.write
@@ -966,6 +1057,24 @@ class TestGeneratePdfLineCap:
         cap_pt = max(0, h.RASTER_HEIGHT_PX - 4) * 72 / h.RASTER_DPI_Y
         assert height <= cap_pt
         assert height >= 48 * h.mm + 1
+
+    def test_64k_message_stops_wrapping_at_the_line_cap(self, tmp_path,
+                                                       monkeypatch):
+        calls = []
+        real_split = h.simpleSplit
+
+        def counting_split(text, font, size, width):
+            calls.append(1)
+            return real_split(text, font, size, width)
+
+        monkeypatch.setattr(h, "simpleSplit", counting_split)
+        message = "\n".join(["x"] * 30000)          # ~60 KB of short lines
+        start = time.monotonic()
+        h.generate_pdf("T", message, str(tmp_path / "big.pdf"))
+        assert time.monotonic() - start < 1.0
+        max_lines = (int(h.RASTER_HEIGHT_PX * 72
+                         / h.RASTER_DPI_Y / 12) + 4)
+        assert len(calls) <= max_lines + 1
 
     def test_long_message_keeps_the_title_and_first_lines(
             self, tmp_path, monkeypatch):
@@ -1392,13 +1501,18 @@ class TestRuntimeStatus:
         assert isinstance(data["updated"], float)
 
     def test_missing_data_directory_is_left_alone(self, tmp_path,
-                                                  monkeypatch):
+                                                  monkeypatch, capsys):
         # The handler is not the process that creates the data volume; a
-        # missing directory must not raise or be created here.
+        # missing directory must not raise or be created here, but it must
+        # say why /status stays without handler data (once, not every poll).
         missing = tmp_path / "not-mounted" / "settings.json"
         monkeypatch.setattr(settings_store, "SETTINGS_FILE", str(missing))
         h.write_runtime_status(availability="online")      # must not raise
+        h.write_runtime_status(availability="online")
         assert not missing.parent.exists()
+        out = capsys.readouterr().out
+        assert out.count("Cannot write runtime status") == 1
+        assert str(missing.parent) in out
 
 
 class TestDisconnect:
@@ -1479,6 +1593,35 @@ class TestAvailabilityPoll:
         assert data["availability"] == "offline"
         assert data["subscription_ok"] is False
         assert c.events == []          # nothing is published while down
+
+    def test_paper_loss_after_known_value_is_logged(
+            self, monkeypatch, capsys):
+        monkeypatch.setattr(h, "printer_device_status",
+                            lambda path=None: (True, "probe"))
+        results = [(True, False)]
+        calls = []
+
+        def query():
+            calls.append(1)
+            if len(calls) == 1:
+                return results[0]
+            return None
+
+        monkeypatch.setattr(h, "query_paper", query)
+        c = RecordingClient()
+        h.publish_availability(c, interval=0.01)
+        deadline = time.time() + 3
+        while len(calls) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        deadline = time.time() + 3
+        out = ""
+        while time.time() < deadline:
+            out += capsys.readouterr().out
+            if "Paper status unavailable" in out:
+                break
+            time.sleep(0.01)
+        assert "Paper status unavailable" in out
+        assert "was ON" in out
 
     def test_publish_error_does_not_end_the_thread(self, monkeypatch, capsys):
         monkeypatch.setattr(h, "printer_device_status",
@@ -1682,6 +1825,31 @@ class TestSettingsReload:
             monkeypatch.undo()
             importlib.reload(h)
 
+    def test_stale_discovery_cleanup_failure_is_logged(
+            self, monkeypatch, tmp_path, capsys):
+        import importlib
+        path = tmp_path / "settings.json"
+        monkeypatch.setattr(h.settings_store, "SETTINGS_FILE", str(path))
+        monkeypatch.setattr(h, "topic", "printer/commands")
+        monkeypatch.setattr(h, "availability_topic", "printer/availability")
+
+        class Info:
+            rc = 4          # MQTT_ERR_NO_CONN
+
+        class Client:
+            def publish(self, topic, payload, qos=0, retain=False):
+                return Info()
+
+        try:
+            h.settings_store.save({"MQTT_TOPIC": "kitchen/commands"}, path)
+            h.apply_runtime_settings(env={}, client=Client())
+            out = capsys.readouterr().out
+            assert "Could not clear stale discovery topic" in out
+            assert "error 4" in out
+        finally:
+            monkeypatch.undo()
+            importlib.reload(h)
+
     @pytest.mark.parametrize("key,attr,previous,new", [
         ("MQTT_BROKER", "broker", "old-broker", "new-broker"),
         ("MQTT_USERNAME", "username", "old-user", "new-user"),
@@ -1863,6 +2031,34 @@ class TestAvailabilityLock:
         thread.join(5)
         assert finished.is_set()
         assert h.topic == "new/commands"
+
+
+    def test_settings_swap_waits_for_the_poller_lock_before_device_too(
+            self, monkeypatch):
+        config = dict(settings_store.DEFAULTS)
+        config["PRINTER_DEVICE"] = "/dev/new-device"
+        monkeypatch.setattr(h.settings_store, "effective",
+                            lambda env=None, path=None: config)
+        original_device = h.printer_device
+        monkeypatch.setattr(h, "printer_device", "/dev/old-device")
+        h._AVAIL_LOCK.acquire()
+        finished = threading.Event()
+
+        def swap():
+            h.apply_runtime_settings(env={})
+            finished.set()
+
+        thread = threading.Thread(target=swap)
+        thread.start()
+        try:
+            assert not finished.wait(0.2)
+            assert h.printer_device == "/dev/old-device"
+        finally:
+            h._AVAIL_LOCK.release()
+            monkeypatch.setattr(h, "printer_device", original_device)
+        thread.join(5)
+        assert finished.is_set()
+        assert h.printer_device == "/dev/new-device"
 
 
 class TestMainLoopThreading:

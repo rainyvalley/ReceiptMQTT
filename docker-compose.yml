@@ -36,7 +36,8 @@ services:
       - RASTER_DPI_X=${RASTER_DPI_X:-203}
       - RASTER_DPI_Y=${RASTER_DPI_Y:-203}
       - RASTER_WIDTH_PX=${RASTER_WIDTH_PX:-}
-      - RASTER_HEIGHT_PX=${RASTER_HEIGHT_PX:-480}
+      # Longest receipt in dot lines; 1600 is about 200 mm of paper.
+      - RASTER_HEIGHT_PX=${RASTER_HEIGHT_PX:-1600}
       # Print jobs queue behind the one printing; when this many are waiting,
       # newer messages are dropped, logged and published to printer/last_error.
       - PRINT_QUEUE_SIZE=${PRINT_QUEUE_SIZE:-16}

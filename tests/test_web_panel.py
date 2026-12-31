@@ -218,7 +218,8 @@ class TestTestPrint:
                            data={"printer_name": "ReceiptPrinter"})
         assert json.loads(resp.data)["success"] is True
 
-    def test_device_error_reported_not_raised(self, client, monkeypatch):
+    def test_device_error_reported_not_raised(self, client, monkeypatch,
+                                              capsys):
         def busy(path, data):
             raise OSError(16, "Device or resource busy")
 
@@ -228,6 +229,9 @@ class TestTestPrint:
         body = json.loads(resp.data)
         assert body["success"] is False
         assert resp.status_code == 502
+        out = capsys.readouterr().out
+        assert "Test print failed" in out
+        assert "Device or resource busy" in out
 
     def test_test_print_requires_auth(self, client):
         resp = client.post("/test-print", data={"printer_name": "R"})
@@ -645,7 +649,7 @@ class TestTestMessage:
         assert body["success"] is True
         assert "kitchen/commands" in body["output"]
 
-    def test_publish_failure_is_reported(self, client, monkeypatch):
+    def test_publish_failure_is_reported(self, client, monkeypatch, capsys):
         def boom():
             raise RuntimeError("connection refused")
         monkeypatch.setattr(w, "publish_test_message", boom)
@@ -653,6 +657,9 @@ class TestTestMessage:
         body = json.loads(resp.data)
         assert resp.status_code == 502
         assert "connection refused" in body["error"]
+        out = capsys.readouterr().out
+        assert "Test message failed" in out
+        assert "connection refused" in out
 
     def test_cooldown_shared_with_test_print(self, client, monkeypatch):
         monkeypatch.setattr(w, "publish_test_message",

@@ -214,15 +214,15 @@ def discovery_messages():
     return messages
 
 # Default receipt printer settings: ghostscript renders the reportlab PDF at
-# 203 dpi into a 384 px wide raster (48 mm roll), matching the old PPD's
-# X48MMY60MM page. The raster height is sized per receipt from the PDF page
-# height; RASTER_HEIGHT_PX is a hard cap. generate_pdf never builds a page
-# taller than it: extra message lines are dropped from the BOTTOM with a
-# loud warning, so the title and first lines always print.
+# 203 dpi into a 384 px wide raster (48 mm roll). The raster height is sized
+# per receipt from the PDF page height; RASTER_HEIGHT_PX is a hard cap of
+# 1600 lines, about 200 mm of paper (~40 lines of body text). generate_pdf
+# never builds a page taller than it: extra message lines are dropped from
+# the BOTTOM with a loud warning, so the title and first lines always print.
 RASTER_DPI_X = _env_int("RASTER_DPI_X", 203)
 RASTER_DPI_Y = _env_int("RASTER_DPI_Y", 203)
 RASTER_WIDTH_PX = _env_int("RASTER_WIDTH_PX", escpos.PAPER_WIDTH_PX)
-RASTER_HEIGHT_PX = _env_int("RASTER_HEIGHT_PX", 480)
+RASTER_HEIGHT_PX = _env_int("RASTER_HEIGHT_PX", 1600)
 
 
 def apply_runtime_settings(env=None, client=None):
@@ -250,15 +250,15 @@ def apply_runtime_settings(env=None, client=None):
     if (password or None) != (config["MQTT_PASSWORD"] or None):
         password = config["MQTT_PASSWORD"] or None
         changed.append("MQTT_PASSWORD")
-    if printer_device != config["PRINTER_DEVICE"]:
-        printer_device = config["PRINTER_DEVICE"]
-        changed.append("PRINTER_DEVICE")
 
-    # Swap the topic globals and clear the retained state they described
-    # under the same lock the availability poller uses. Otherwise a poll in
-    # flight can read a half-swapped set (old availability topic, new paper
-    # topic) and publish across the two.
+    # Swap the device and topic globals under the same lock the availability
+    # poller uses for its paper read/publish. Otherwise a poll in flight can
+    # read a half-swapped set (old device with the new paper topic, old
+    # availability topic with a new paper topic) and publish across the two.
     with _AVAIL_LOCK:
+        if printer_device != config["PRINTER_DEVICE"]:
+            printer_device = config["PRINTER_DEVICE"]
+            changed.append("PRINTER_DEVICE")
         for key, name in TOPIC_GLOBALS.items():
             if globals()[name] != config[key]:
                 if client is not None:
@@ -271,10 +271,16 @@ def apply_runtime_settings(env=None, client=None):
                             != discovery_node(config[key])):
                         for stale_topic in discovery_topics():
                             try:
-                                client.publish(stale_topic, b"", qos=1,
-                                               retain=True)
-                            except Exception:
-                                pass
+                                info = client.publish(stale_topic, b"",
+                                                      qos=1, retain=True)
+                            except Exception as e:
+                                print(f"Could not clear stale discovery "
+                                      f"topic {stale_topic}: {e}")
+                            else:
+                                rc = getattr(info, "rc", 0)
+                                if rc not in (0, None):
+                                    print(f"Could not clear stale discovery "
+                                          f"topic {stale_topic}: error {rc}")
                 globals()[name] = config[key]
                 changed.append(key)
 
@@ -452,14 +458,18 @@ def publish_counters(dropped, failed, force=False):
 
     A flood of drops would otherwise mean two retained publishes per drop.
     Updates are coalesced to at most one per second per client - the first
-    always goes out at once - and the availability poll re-publishes the
+    always goes out at once - and the one-second flusher re-publishes the
     latest values, so the sensors still converge on the true totals.
     """
     client = _CLIENT
     now = time.monotonic()
     with _COUNTER_LOCK:
         state = _COUNTER_STATE
-        state["dropped"], state["failed"] = dropped, failed
+        # Totals only ever grow. A stale snapshot from a caller that was
+        # scheduled later must not rewind the shared totals (or the retained
+        # topic) back to an older value.
+        state["dropped"] = max(state["dropped"], dropped)
+        state["failed"] = max(state["failed"], failed)
         if (not force and client is state["client"]
                 and now - state["published_at"] < COUNTER_PUBLISH_INTERVAL):
             state["dirty"] = True
@@ -475,7 +485,7 @@ def publish_counters(dropped, failed, force=False):
             state["dirty"] = False
         else:
             # The update did not make it to the queue; keep it pending so the
-            # availability poll's flush_counters retries the newest totals.
+            # flusher retries the newest totals.
             state["dirty"] = True
 
 
@@ -494,6 +504,7 @@ def flush_counters():
 
 
 LAST_ERROR_INTERVAL = 1.0   # seconds between retained last_error updates
+COALESCED_FLUSH_INTERVAL = min(COUNTER_PUBLISH_INTERVAL, LAST_ERROR_INTERVAL)
 _LAST_ERROR_LOCK = threading.Lock()
 _LAST_ERROR_STATE = {"client": None, "published_at": 0.0, "pending": None}
 
@@ -504,7 +515,11 @@ def _coalesce_last_error(payload):
     A flood of drops/rejects would otherwise publish a retained last_error
     for every message. As with the counters, the first update goes out at
     once; later ones inside the window replace each other and are flushed by
-    the availability poll (or the next update after the window).
+    the one-second flusher (or the next update after the window).
+
+    Returns True when the payload was queued. A failed publish is kept
+    pending (without advancing published_at) so the next call or flush
+    retries it instead of silently dropping the retained error state.
     """
     client = _CLIENT
     now = time.monotonic()
@@ -513,23 +528,27 @@ def _coalesce_last_error(payload):
         if (client is state["client"]
                 and now - state["published_at"] < LAST_ERROR_INTERVAL):
             state["pending"] = payload
-            return None
-        state["client"] = client
-        state["published_at"] = now
-        state["pending"] = None
-    return payload
+            return False
+        if _safe_publish(last_error_topic, json.dumps(payload)):
+            state["client"] = client
+            state["published_at"] = now
+            state["pending"] = None
+            return True
+        state["pending"] = payload
+        return False
 
 
 def flush_last_error():
     """Publish the most recent last_error held back by the coalescing window."""
     with _LAST_ERROR_LOCK:
-        payload = _LAST_ERROR_STATE["pending"]
+        state = _LAST_ERROR_STATE
+        payload = state["pending"]
         if payload is None:
             return
-        _LAST_ERROR_STATE["pending"] = None
-        _LAST_ERROR_STATE["client"] = _CLIENT
-        _LAST_ERROR_STATE["published_at"] = time.monotonic()
-    _safe_publish(last_error_topic, json.dumps(payload))
+        if _safe_publish(last_error_topic, json.dumps(payload)):
+            state["pending"] = None
+            state["client"] = _CLIENT
+            state["published_at"] = time.monotonic()
 
 
 def report_event(kind, label, detail, dropped, failed):
@@ -545,18 +564,35 @@ def report_event(kind, label, detail, dropped, failed):
             text = f"{reason}, job {title!r} dropped"
         else:
             text = f"job {title!r} failed: {(detail or '')[:ERROR_DETAIL_CAP]}"
-        payload = _coalesce_last_error({
+        _coalesce_last_error({
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "kind": kind,
             "message": text,
             "dropped_total": dropped,
             "failed_total": failed,
         })
-        if payload is not None:
-            _safe_publish(last_error_topic, json.dumps(payload))
         publish_counters(dropped, failed)
     except Exception as e:   # never propagate into the worker/network thread
         print(f"Could not report {kind} job: {e}")
+
+
+PAPER_QUERY_WARN_INTERVAL = 60.0
+_PAPER_QUERY_WARN_LOCK = threading.Lock()
+_PAPER_QUERY_WARN = {"key": None, "next": 0.0}
+
+
+def _warn_paper_query_error(device, error):
+    """Log a throttled paper-query error for one device/errno pair."""
+    now = time.monotonic()
+    key = (device, error.errno)
+    with _PAPER_QUERY_WARN_LOCK:
+        state = _PAPER_QUERY_WARN
+        if state["key"] == key and now < state["next"]:
+            return
+        state["key"] = key
+        state["next"] = now + PAPER_QUERY_WARN_INTERVAL
+    errno_name = errno.errorcode.get(error.errno, str(error.errno))
+    print(f"Paper status query failed for {device}: {errno_name}: {error}")
 
 
 def query_paper():
@@ -582,7 +618,9 @@ def query_paper():
                 # captured output, and reading the file back would decode its
                 # bytes as sensor status and publish invented paper state.
                 return None
-        except OSError:
+        except OSError as e:
+            if e.errno not in (errno.EBUSY, errno.EAGAIN):
+                _warn_paper_query_error(printer_device, e)
             return None
         fd = os.open(printer_device, os.O_RDWR | os.O_NONBLOCK)
         os.write(fd, PAPER_QUERY)
@@ -601,9 +639,12 @@ def query_paper():
         # Bits 2 and 3 both set: near-end (low paper) sensor has tripped.
         return ((status & 0x60) != 0x60, (status & 0x0C) == 0x0C)
     except OSError as e:
-        if e.errno not in (errno.EBUSY, errno.EAGAIN, errno.ENODEV,
-                           errno.ENOENT, errno.EACCES):
-            print(f"Paper status query failed: {e}")
+        # EBUSY/EAGAIN are the normal "job or poll holds usblp" answer and
+        # stay quiet. ENODEV/ENOENT/EACCES mean the sensor went away or
+        # became unreadable; log them (throttled) instead of freezing the
+        # retained paper state silently.
+        if e.errno not in (errno.EBUSY, errno.EAGAIN):
+            _warn_paper_query_error(printer_device, e)
         return None
     finally:
         if fd is not None:
@@ -666,6 +707,10 @@ def probe_printer_device(path=None):
     return printer_device_status(path)[0]
 
 
+_RUNTIME_STATUS_WARN_LOCK = threading.Lock()
+_RUNTIME_STATUS_WARNED = set()
+
+
 def write_runtime_status(availability=None, subscription_ok=None,
                          device_online=None):
     """Best-effort live state for the panel's /status; never raises.
@@ -677,7 +722,15 @@ def write_runtime_status(availability=None, subscription_ok=None,
     """
     directory = os.path.dirname(settings_store.runtime_status_path()) or "."
     if not os.path.isdir(directory):
-        return                  # panel and handler both need the data volume
+        # Panel and handler both need the data volume. The docstring promises
+        # failures are logged; returning silently hid a missing mount.
+        with _RUNTIME_STATUS_WARN_LOCK:
+            first = directory not in _RUNTIME_STATUS_WARNED
+            _RUNTIME_STATUS_WARNED.add(directory)
+        if first:
+            print(f"Cannot write runtime status: directory {directory} "
+                  f"does not exist")
+        return
     path = settings_store.runtime_status_path()
     data = {"updated": time.time()}
     if availability is not None:
@@ -762,43 +815,69 @@ def publish_availability(client, interval=60):
         # Paper sensor. Polled on the same cadence so only one thread
         # ever touches the device. An unanswered query leaves the last
         # known value retained rather than reporting a false "out".
-        result = query_paper()
-        if result is None:
-            if not state["warned_no_sensor"] and state["paper"] is None:
-                print(f"No paper status from {printer_device} "
-                      "(printer may be unidirectional)")
-                state["warned_no_sensor"] = True
-        else:
-            paper, low = result
+        # Hold the same lock as the settings swap so the device, topic names
+        # and published paper state always belong to the same configuration.
+        with _AVAIL_LOCK:
+            result = query_paper()
+            if result is None:
+                if not state["warned_no_sensor"] and state["paper"] is None:
+                    print(f"No paper status from {printer_device} "
+                          "(printer may be unidirectional)")
+                    state["warned_no_sensor"] = True
+                elif (state["paper"] is not None
+                      and not state["warned_unavailable"]):
+                    was = "ON" if state["paper"] else "OFF"
+                    print(f"Paper status unavailable from {printer_device} "
+                          f"(was {was}; keeping last known state)")
+                    state["warned_unavailable"] = True
+            else:
+                state["warned_unavailable"] = False
+                paper, low = result
 
-            payload = "ON" if paper else "OFF"
-            if paper != state["paper"]:
-                print(f"Publishing paper: {payload}")
-                state["paper"] = paper
-            client.publish(paper_topic, payload, qos=1, retain=True)
+                payload = "ON" if paper else "OFF"
+                if paper != state["paper"]:
+                    print(f"Publishing paper: {payload}")
+                    state["paper"] = paper
+                client.publish(paper_topic, payload, qos=1, retain=True)
 
-            low_payload = "ON" if low else "OFF"
-            if low != state["low"]:
-                print(f"Publishing paper_low: {low_payload}")
-                state["low"] = low
-            client.publish(paper_low_topic, low_payload, qos=1, retain=True)
+                low_payload = "ON" if low else "OFF"
+                if low != state["low"]:
+                    print(f"Publishing paper_low: {low_payload}")
+                    state["low"] = low
+                client.publish(paper_low_topic, low_payload, qos=1, retain=True)
         # The counters and last_error are coalesced to one publish per
         # second; an event burst that ended inside that window is flushed on
-        # this cadence.
+        # this cadence too.
         flush_counters()
         flush_last_error()
         return True
 
     def publish_status():
         state = {"status": None, "paper": None, "low": None,
-                 "warned_no_sensor": False}
+                 "warned_no_sensor": False, "warned_unavailable": False}
         while True:
             try:
                 if not poll_once(state):
                     return
             except Exception as e:   # a bad publish must not end the poller
                 print(f"Availability poll failed: {e}")
-            time.sleep(interval)
+            # Sleep until the next poll, but wake every second (or sooner on
+            # shutdown) to flush coalesced counters/last_error: a 60 s poll
+            # interval must not delay a 1 s coalescing window by a minute.
+            deadline = time.monotonic() + interval
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                if SHUTDOWN.wait(min(left, COALESCED_FLUSH_INTERVAL)):
+                    return
+                if _CLIENT is None or not _client_is_connected(client):
+                    continue
+                try:
+                    flush_counters()
+                    flush_last_error()
+                except Exception as e:
+                    print(f"Availability poll failed: {e}")
 
     thread = threading.Thread(target=publish_status, daemon=True)
     thread.start()
@@ -1204,6 +1283,14 @@ _INTAKE_LOG_LOCK = threading.Lock()
 _INTAKE_LOG_STATE = {"next": 0.0, "suppressed": 0}
 
 
+def _topic_for_log(topic):
+    """Topic text safe for one log line; control characters are escaped."""
+    text = str(topic)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return repr(text)
+    return text
+
+
 def log_intake(message):
     """Print at most one per-message intake line per interval.
 
@@ -1354,10 +1441,12 @@ class PrintWorker:
                 try:
                     job()
                 except Exception as e:   # one bad job must not kill the worker
-                    print(f"Error printing job: {e}")
+                    label = getattr(job, "label", "")
+                    print(f"Error printing job {label!r}: "
+                          f"{type(e).__name__}: {e}")
                     with self._lock:
                         self.failed += 1
-                    self._report("failed", getattr(job, "label", ""),
+                    self._report("failed", label,
                                  f"{type(e).__name__}: {e}")
             finally:
                 self._queue.task_done()
@@ -1437,8 +1526,9 @@ def on_message(client, userdata, msg):
     # paho 2.x sets a bool, paho 1.x (what the Alpine image ships) an int
     # 0/1, so this must be a truth test: `is True` would let a retained
     # command reprint on every reconnect/restart.
+    topic_text = _topic_for_log(msg.topic)
     if getattr(msg, "retain", False):
-        log_intake(f"Ignoring retained message on topic {msg.topic}")
+        log_intake(f"Ignoring retained message on topic {topic_text}")
         return
     payload_bytes = getattr(msg, "payload", b"") or b""
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
@@ -1446,19 +1536,32 @@ def on_message(client, userdata, msg):
         # from the payload is published; only the generic counters report it.
         get_worker().reject("", f"payload exceeds {MAX_PAYLOAD_BYTES} bytes")
         log_intake(f"Ignoring {len(payload_bytes)}-byte message on topic "
-                   f"{msg.topic} (limit {MAX_PAYLOAD_BYTES})")
+                   f"{topic_text} (limit {MAX_PAYLOAD_BYTES})")
         return
     payload_text = payload_bytes.decode(errors="ignore")
     try:
         payload = json.loads(payload_text)
-        if not isinstance(payload, dict):
-            raise ValueError("Payload is not a JSON object")
+    except json.JSONDecodeError as e:
+        log_intake(f"Error decoding JSON: {e}")
+        get_worker().reject("", "message is not valid JSON")
+        return
+    if not isinstance(payload, dict):
+        log_intake("Error handling message: Payload is not a JSON object")
+        get_worker().reject("", "message is not a JSON object")
+        return
+    try:
         printer_name = payload.get("printer_name")
         # Coerce: JSON can carry numbers/lists/null here, which would fail
         # later on the worker thread. Newlines would draw as one long line.
-        title = " ".join(str(payload.get("title", "Print Job")).split())
-        title = title[:MAX_TITLE_CHARS]
-        message = str(payload.get("message", "No message provided"))
+        # An explicit JSON null is not the string "None": use the defaults.
+        raw_title = payload.get("title")
+        title = ("" if raw_title is None
+                 else " ".join(str(raw_title).split()))
+        title = title[:MAX_TITLE_CHARS] or "Print Job"
+        raw_message = payload.get("message")
+        message = "No message provided" if raw_message is None else str(raw_message)
+        if not message:
+            message = "No message provided"
 
         if not printer_name:
             get_worker().reject(title, "missing printer_name")
@@ -1481,14 +1584,11 @@ def on_message(client, userdata, msg):
         if get_worker().submit(job, label=title):
             # Log acceptance, not arrival: a refused message already has its
             # throttled drop/reject line, and a flood must not log per message.
-            log_intake(f"Received message on topic {msg.topic}")
+            log_intake(f"Received message on topic {topic_text}")
 
-    except json.JSONDecodeError as e:
-        log_intake(f"Error decoding JSON: {e}")
-        get_worker().reject("", "message is not valid JSON")
     except Exception as e:
-        log_intake(f"Error handling message: {e}")
-        get_worker().reject("", "message is not a JSON object")
+        log_intake(f"Error handling message: {type(e).__name__}: {e}")
+        get_worker().reject("", f"internal error: {type(e).__name__}: {e}")
 
 
 def break_word(word, max_width, font="Helvetica", size=10):
@@ -1499,12 +1599,16 @@ def break_word(word, max_width, font="Helvetica", size=10):
     """
     chunks = []
     chunk = ""
+    width = 0.0
     for ch in word:
-        if chunk and pdfmetrics.stringWidth(chunk + ch, font, size) > max_width:
+        ch_width = pdfmetrics.stringWidth(ch, font, size)
+        if chunk and width + ch_width > max_width:
             chunks.append(chunk)
             chunk = ch
+            width = ch_width
         else:
             chunk += ch
+            width += ch_width
     if chunk:
         chunks.append(chunk)
     return chunks
@@ -1549,24 +1653,32 @@ def generate_pdf(title, message, pdf_path, profile=None):
     margin = 5 * mm  # Margins for the receipt
     content_width = page_width - (2 * margin)
 
+    # Nothing below the raster cap is ever printed, so stop wrapping as soon
+    # as the cap is reached: a huge message must not make a huge PDF (or a
+    # 64 KB wrap pass) for ghostscript to chew on.
+    line_height = 12  # Line height in points
+    max_lines = int(RASTER_HEIGHT_PX * 72 / RASTER_DPI_Y / line_height) + 4
+
     # Split message into wrapped lines based on content width. reportlab's
     # simpleSplit does the greedy word wrap; a chunk that is still wider
     # than the line (one unbreakable word) is hard-broken with break_word.
     lines = []
     for part in message.split('\n'):
+        if len(lines) >= max_lines:
+            break
         if not part.strip():
             lines.append("")   # keep blank lines as real vertical gaps
             continue
         for line in simpleSplit(part.strip(), "Helvetica", 10, content_width):
+            if len(lines) >= max_lines:
+                break
             if pdfmetrics.stringWidth(line, "Helvetica", 10) <= content_width:
                 lines.append(line)
             else:
-                lines.extend(break_word(line, content_width))
-
-    # Nothing below the raster cap is ever printed, so stop here: a huge
-    # message must not make a huge PDF for ghostscript to chew on.
-    line_height = 12  # Line height in points
-    max_lines = int(RASTER_HEIGHT_PX * 72 / RASTER_DPI_Y / line_height) + 4
+                for chunk in break_word(line, content_width):
+                    if len(lines) >= max_lines:
+                        break
+                    lines.append(chunk)
     if len(lines) > max_lines:
         lines = lines[:max_lines]
 
@@ -1637,7 +1749,7 @@ def pdf_to_escpos(pdf_path, settings, page_height_pt=None, profile=None,
     page_height_pt is the page height in points from generate_pdf(); the
     -g raster height is sized from it because -dFIXEDMEDIA pins the device
     to -g and would silently clip any receipt taller than the fixed
-    480-line (60 mm) default. Falls back to RASTER_HEIGHT_PX when unset
+    1600-line (200 mm) default. Falls back to RASTER_HEIGHT_PX when unset
     (e.g. scripts/smoke_test.sh calls this with two arguments).
 
     profile and width_px are the per-job paper snapshot (see print_job); when
@@ -1697,7 +1809,7 @@ def _write_device(path, data):
     bytes hit the printer before we report success. Errors, EBUSY included,
     propagate as OSError; send_raw_to_printer retries EBUSY.
     """
-    fd = os.open(path, os.O_WRONLY | os.O_SYNC | os.O_NONBLOCK)
+    fd = os.open(path, os.O_WRONLY | os.O_SYNC | os.O_NONBLOCK | os.O_TRUNC)
     deadline = time.monotonic() + DEVICE_WRITE_TIMEOUT
     try:
         written = 0
@@ -1741,9 +1853,13 @@ def write_device_retrying(path, data):
             if e.errno != errno.EBUSY:
                 raise
             last_err = e
-            print(f"Device busy (attempt {attempt + 1}/{DEVICE_BUSY_RETRIES}); "
-                  "retrying shortly")
-            time.sleep(DEVICE_BUSY_BACKOFF)
+            if attempt + 1 < DEVICE_BUSY_RETRIES:
+                print(f"Device busy (attempt {attempt + 1}/"
+                      f"{DEVICE_BUSY_RETRIES}); retrying shortly")
+                time.sleep(DEVICE_BUSY_BACKOFF)
+            else:
+                print(f"Device busy (attempt {attempt + 1}/"
+                      f"{DEVICE_BUSY_RETRIES}); giving up")
     raise last_err
 
 
